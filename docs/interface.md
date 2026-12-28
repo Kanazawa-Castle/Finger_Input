@@ -124,6 +124,9 @@ core.hand_state のデータ型と以下の公開名を認識エンジン差し�
 |HandFrame|frame_id|int|系列内で増加するフレーム番号|
 ||timestamp_ms|int|単調時計に基づく取得時刻 ms。系列内で増加、日時ではない|
 ||left, right|HandState?|本人の左手・右手。未検出ならそれぞれ None|
+||audio|AudioLevel?|任意の音量情報。既存の位置引数を維持するため末尾に追加し、既定は None|
+|AudioLevel|timestamp_ms|int|マイクのコールバック処理時刻（単調時計のミリ秒）。画像の取得時刻とは独立|
+||rms|float|直近約50msのモノラル音量の二乗平均平方根。無音は0、振幅の基準は1。デシベル値ではない|
 |HandState|handedness|Literal["left", "right"]|本人の左右。格納先と一致させる|
 ||fingers|FingerState|未判定時は全指 None のオブジェクト|
 ||landmarks|tuple[tuple[float, float, float], ...]?|骨格21点の (x,y,z)。点数不足なら全体を None|
@@ -206,6 +209,10 @@ moving = frames.next(left=left, right=HandState("right", movement_delta=(0.1, 0.
 lost = frames.next(left=left)
 again = frames.next(left=left, right=right)
 ```
+
+## マイク（任意）
+
+カメラ起動時に `--mic` がある場合だけ既定の入力機器を開く。認識後、ハンドラーへ渡す時点の最新値を `frame.audio` に付与する。同じ値が複数フレームに渡るため、新しい音量かどうかは `frame.audio.timestamp_ms` で確認する。無効時、初回受信前、受信エラー、250ms超の古い値は None。音量だけで発話の有無は確定できない。手の検出や入力許可の条件は変わらない。
 
 ## 入力と安全管理
 

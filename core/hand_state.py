@@ -43,11 +43,18 @@ class HandState:
 
 
 @dataclass(frozen=True)
+class AudioLevel:
+    timestamp_ms: int
+    rms: float
+
+
+@dataclass(frozen=True)
 class HandFrame:
     frame_id: int
     timestamp_ms: int
     left: HandState | None = None
     right: HandState | None = None
+    audio: AudioLevel | None = None
 
 
 @dataclass(frozen=True)

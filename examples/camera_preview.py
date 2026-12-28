@@ -206,8 +206,12 @@ def _configure_capture(camera):
             camera.set(height, size[1])
 
 
-def run(index, limit, trial=None, *, device="auto", live_mouse=None, settings=None):
+def run(index, limit, trial=None, *, device="auto", live_mouse=None, settings=None, mic=False):
     tracker = HandTracker()
+    audio_session = nullcontext()
+    if mic:
+        from core.microphone import microphone
+        audio_session = microphone()
     with detector(device) as model:
         camera = cv2.VideoCapture(index, cv2.CAP_DSHOW)
         try:
@@ -224,8 +228,8 @@ def run(index, limit, trial=None, *, device="auto", live_mouse=None, settings=No
             camera.release()
             raise
         session = settings.session(live_mouse or trial.io) if settings else nullcontext()
-        with LatestFrame(camera, exposure) as stream, session:
-            _preview(stream, model, tracker, limit, trial, live_mouse, settings)
+        with LatestFrame(camera, exposure) as stream, session, audio_session as audio:
+            _preview(stream, model, tracker, limit, trial, live_mouse, settings, audio)
         if isinstance(stream.capture_fps, float):
             print(f"Camera FPS: {stream.capture_fps:.2f}")
 
@@ -274,7 +278,9 @@ class _Recognizer:
         return image, frame, captured, perf_counter() - before
 
 
-def _preview(stream, model, tracker, limit, trial, live_mouse, settings):
+def _preview(stream, model, tracker, limit, trial, live_mouse, settings, audio=None):
+    if audio is not None:
+        from dataclasses import replace
     lock = settings.cursor.lock if settings else nullcontext()
     count = seen = both = 0
     total = 0
@@ -286,6 +292,8 @@ def _preview(stream, model, tracker, limit, trial, live_mouse, settings):
         pending = worker.submit(recognizer.next_frame, None)
         while True:
             image, frame, captured, elapsed = pending.result()
+            if audio is not None:
+                frame = replace(frame, audio=audio())
             if start is None:
                 start = captured
             total += elapsed
@@ -312,6 +320,10 @@ def _preview(stream, model, tracker, limit, trial, live_mouse, settings):
             if not limit or count < limit:
                 pending = worker.submit(recognizer.next_frame, spare)
                 spare = image
+            if audio is not None:
+                level = frame.audio
+                footer = (*footer, "MIC ON | no signal" if level is None else
+                          f"MIC ON | RMS {level.rms:.4f}")
             canvas = render(image, settings.preview(frame) if settings else frame, footer)
             if settings:
                 settings.draw(canvas, FONT, SMALL, JP)
@@ -345,6 +357,7 @@ def _preview(stream, model, tracker, limit, trial, live_mouse, settings):
 def main(mode=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", choices=("auto", "cpu", "gpu"), default="auto")
+    parser.add_argument("--mic", action="store_true", help="Enable microphone level (off by default)")
     if mode:
         options = parser.add_mutually_exclusive_group()
         options.add_argument("--handler", help="Trusted local module:function accepting (frame, io)")
@@ -363,7 +376,7 @@ def main(mode=None):
             parser.error("--sensitivity requires the built-in mouse handler")
     try:
         if mode is None:
-            run(args.camera, args.frames, device=args.device)
+            run(args.camera, args.frames, device=args.device, mic=args.mic)
             return
         settings = None
         if mode == "mouse" and args.handler in (None, "mouse.handler:handle_mouse"):
@@ -375,7 +388,7 @@ def main(mode=None):
 
             with windows_input() as io:
                 io.set_mode("mouse")
-                run(args.camera, args.frames, live_mouse=io, settings=settings, device=args.device)
+                run(args.camera, args.frames, live_mouse=io, settings=settings, device=args.device, mic=args.mic)
             return
         if settings:
             handler = settings.handle
@@ -383,7 +396,7 @@ def main(mode=None):
             handler = load_handler(args.handler) if args.handler else None
         trial = CameraTrial(mode, handler)
         with trial.io:
-            run(args.camera, args.frames, trial, settings=settings, device=args.device)
+            run(args.camera, args.frames, trial, settings=settings, device=args.device, mic=args.mic)
         print("Recent recorded actions:", trial.log.events)
     except (RuntimeError, OSError, cv2.error) as error:
         raise SystemExit(str(error)) from error
