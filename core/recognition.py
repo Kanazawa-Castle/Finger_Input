@@ -62,6 +62,67 @@ def _angle(a, b, c):
     return degrees(acos(max(-1, min(1, cosine))))
 
 
+def _thumb_across_palm(world):
+    """Check opposition in the hand's own 3D frame, independent of camera roll."""
+    base, tip, index, pinky = (world[i] for i in (2, 4, 5, 17))
+    width = dist(index, pinky)
+    if not isfinite(width) or width < 1e-6:
+        return False
+    axis = tuple((p - i) / width for i, p in zip(index, pinky))
+    across = sum((t - i) * u for t, i, u in zip(tip, index, axis)) / width
+    advance = sum((t - b) * u for t, b, u in zip(tip, base, axis)) / width
+    # A raised thumb can project over the palm while remaining far from it.
+    nearest = tuple(i + across * width * u for i, u in zip(index, axis))
+    return (0.15 <= across <= 1.15 and advance >= 0.30
+            and dist(tip, nearest) <= 0.55 * width)
+
+
+def _thumb_on_fist(world, states):
+    """A straight thumb resting on curled fingers still closes the fist."""
+    if states.get("thumb") is False or not all(states.get(name) is False for name in FINGERS[1:]):
+        return False
+    length = sum(dist(world[i], world[i + 1]) for i in (1, 2, 3))
+    palm = dist(world[0], world[9])
+    if not all(isfinite(x) and x > 1e-6 for x in (length, palm)):
+        return False
+    # Keep a definite extension if the thumb appears unusually short.
+    if states.get("thumb") is True and length < 0.90 * palm:
+        return False
+    return any(dist(world[4], world[i]) <= 0.40 * length for i in (6, 7, 8, 10, 11, 12))
+
+
+def _borderline_thumb(world):
+    """Resolve ambiguous thumb angles using curl and separation from the palm."""
+    root, base, joint, tip = world[1:5]
+    index, middle, pinky = world[5], world[9], world[17]
+    width = dist(index, pinky)
+    length = dist(root, base) + dist(base, joint) + dist(joint, tip)
+    if not all(isfinite(x) and x > 1e-6 for x in (width, length)):
+        return None
+    extension = dist(root, tip) / length
+    gap = dist(tip, index) / width
+    if extension <= 0.90 and gap <= 0.65:
+        return False
+    if gap <= 1.0 and dist(tip, middle) <= 0.85 * width and extension <= 0.94:
+        return False
+    if extension >= 0.95 and gap >= 1.1 and dist(tip, middle) >= 1.2 * width:
+        return True
+    return None
+
+
+def _borderline_finger(wrist, base, tip):
+    """Resolve uncertain IP angles only for clear outward or inward direction."""
+    scale = dist(wrist, base) * dist(base, tip)
+    if not isfinite(scale) or scale < 1e-9:
+        return None
+    direction = sum((b - w) * (t - b) for w, b, t in zip(wrist, base, tip)) / scale
+    if direction >= 0.55:
+        return True
+    if direction <= -0.20:
+        return False
+    return None
+
+
 def finger_shape(world):
     """Use metric 3D coordinates so image aspect ratio does not bias angles."""
     if len(world) != 21:
@@ -77,6 +138,28 @@ def finger_shape(world):
             states[name] = True
         elif min(near, far) <= 130:
             states[name] = False
+        elif name != "thumb":
+            states[name] = _borderline_finger(world[0], a, d)
+            # A curled outer finger may point sideways while staying near the wrist.
+            if name in ("ring", "pinky") and states[name] is None:
+                radius = dist(world[0], a)
+                if isfinite(radius) and radius > 1e-6 and dist(world[0], d) <= 1.2 * radius:
+                    states[name] = False
+        else:
+            states[name] = _borderline_thumb(world)
+    # Only reconsider the pinky with a clear extended middle and curled ring.
+    if ("pinky" in angles and states.get("middle") is True
+            and states.get("ring") is False and states.get("pinky") is not False):
+        a, b, c, d = world[17:21]
+        radius = dist(world[0], a)
+        if isfinite(radius) and radius > 1e-6 and dist(world[0], d) < radius:
+            states["pinky"] = False
+        elif states.get("pinky") is None and max(angles["pinky"]) < 145:
+            length = dist(a, b) + dist(b, c) + dist(c, d)
+            if dist(a, d) <= 0.85 * length:
+                states["pinky"] = False
+    if "thumb" in angles and (_thumb_across_palm(world) or _thumb_on_fist(world, states)):
+        states["thumb"] = False
     return FingerState(**states), angles or None
 
 
