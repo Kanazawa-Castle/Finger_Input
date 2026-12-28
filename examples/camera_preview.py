@@ -1,6 +1,7 @@
 """Local camera preview. Mouse input is recorded unless --live is selected."""
 import argparse
 import hashlib
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from pathlib import Path
 from time import perf_counter
@@ -126,8 +127,8 @@ def detector(device="auto"):
         return create("CPU")
 
 
-def detect(model, tracker, image, timestamp):
-    rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+def detect(model, tracker, image, timestamp, rgb_buffer=None):
+    rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB, dst=rgb_buffer)
     source = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
     return tracker.convert(model.detect_for_video(source, timestamp), timestamp, mirrored=True)
 
@@ -186,14 +187,23 @@ def render(image, frame, footer=()):
 def _configure_capture(camera):
     width, height = cv2.CAP_PROP_FRAME_WIDTH, cv2.CAP_PROP_FRAME_HEIGHT
     original = (camera.get(width), camera.get(height))
-    if original[0] <= 1280 or original[1] < 720:
-        return
-    camera.set(width, 1280)
-    camera.set(height, 720)
-    # Some drivers silently select a nearby mode with a different aspect ratio.
-    if (camera.get(width), camera.get(height)) != (1280, 720):
-        camera.set(width, original[0])
-        camera.set(height, original[1])
+    if original[0] > 1280 and original[1] >= 720:
+        camera.set(width, 1280)
+        camera.set(height, 720)
+        # Some drivers silently select a nearby mode with a different aspect ratio.
+        if (camera.get(width), camera.get(height)) != (1280, 720):
+            camera.set(width, original[0])
+            camera.set(height, original[1])
+    # Negotiate after resolution changes, which can reset the frame interval.
+    fps = camera.get(cv2.CAP_PROP_FPS)
+    if fps < 29.9:
+        size = camera.get(width), camera.get(height)
+        camera.set(cv2.CAP_PROP_FPS, 30)
+        if (camera.get(width), camera.get(height)) != size:
+            if fps > 0:
+                camera.set(cv2.CAP_PROP_FPS, fps)
+            camera.set(width, size[0])
+            camera.set(height, size[1])
 
 
 def run(index, limit, trial=None, *, device="auto", live_mouse=None, settings=None):
@@ -206,12 +216,62 @@ def run(index, limit, trial=None, *, device="auto", live_mouse=None, settings=No
             if not camera.isOpened():
                 raise RuntimeError("Cannot open camera. Check Windows permissions or --camera 1.")
             _configure_capture(camera)
+            exposure = None
+            if camera.getBackendName() == "DSHOW" and 0 <= index < 100:
+                from .exposure import ExposureGuard
+                exposure = ExposureGuard(index)
         except BaseException:
             camera.release()
             raise
         session = settings.session(live_mouse or trial.io) if settings else nullcontext()
-        with LatestFrame(camera) as stream, session:
+        with LatestFrame(camera, exposure) as stream, session:
             _preview(stream, model, tracker, limit, trial, live_mouse, settings)
+        if isinstance(stream.capture_fps, float):
+            print(f"Camera FPS: {stream.capture_fps:.2f}")
+
+
+def _prepare_image(image, buffer=None):
+    height, width = image.shape[:2]
+    if width <= 960:
+        return cv2.flip(image, 1)
+    resized = cv2.resize(image, (960, round(960 * height / width)), dst=buffer)
+    return cv2.flip(resized, 1, dst=resized)
+
+
+def _brighten_if_dark(image):
+    """Adjust the private preview buffer, never the camera's source frame."""
+    mean = image[::16, ::16].mean()
+    if 1 <= mean < 90:
+        cv2.convertScaleAbs(image, dst=image, alpha=min(4.0, 90 / mean))
+
+
+def _preview_key():
+    # Win32 can dispatch window events without sleeping. Capture paces the loop.
+    if cv2.currentUIFramework() == "WIN32":
+        return cv2.pollKey() & 255
+    return cv2.waitKey(1) & 255
+
+
+class _Recognizer:
+    """One ordered VIDEO stream. Only the worker touches the tracker."""
+    def __init__(self, stream, model, tracker):
+        self.stream = stream
+        self.model = model
+        self.tracker = tracker
+        self.rgb = None
+
+    def next_frame(self, buffer):
+        timestamp, image = self.stream.take()
+        while timestamp <= self.tracker.previous.timestamp_ms:
+            timestamp, image = self.stream.take()
+        captured = perf_counter()
+        image = _prepare_image(image, buffer)
+        _brighten_if_dark(image)
+        if self.rgb is None or self.rgb.shape != image.shape or self.rgb.dtype != image.dtype:
+            self.rgb = np.empty_like(image)
+        before = perf_counter()
+        frame = detect(self.model, self.tracker, image, timestamp, self.rgb)
+        return image, frame, captured, perf_counter() - before
 
 
 def _preview(stream, model, tracker, limit, trial, live_mouse, settings):
@@ -219,19 +279,16 @@ def _preview(stream, model, tracker, limit, trial, live_mouse, settings):
     count = seen = both = 0
     total = 0
     start = None
+    recognizer = _Recognizer(stream, model, tracker)
+    worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hand-recognition")
+    spare = None
     try:
+        pending = worker.submit(recognizer.next_frame, None)
         while True:
-            timestamp, image = stream.take()
+            image, frame, captured, elapsed = pending.result()
             if start is None:
-                start = perf_counter()
-            if timestamp <= tracker.previous.timestamp_ms:
-                continue
-            if image.shape[1] > 960:
-                image = cv2.resize(image, (960, round(960 * image.shape[0] / image.shape[1])))
-            image = cv2.flip(image, 1)
-            before = perf_counter()
-            frame = detect(model, tracker, image, timestamp)
-            total += perf_counter() - before
+                start = captured
+            total += elapsed
             count += 1
             seen += bool(frame.left or frame.right)
             both += bool(frame.left and frame.right)
@@ -251,13 +308,17 @@ def _preview(stream, model, tracker, limit, trial, live_mouse, settings):
                     ready = trial.ready if trial else False
                 if settings and not ready and not settings.editing:
                     settings.pause()
+            # At most one inference ahead. Never write into the displayed image.
+            if not limit or count < limit:
+                pending = worker.submit(recognizer.next_frame, spare)
+                spare = image
             canvas = render(image, settings.preview(frame) if settings else frame, footer)
             if settings:
                 settings.draw(canvas, FONT, SMALL, JP)
             cv2.imshow(TITLE, canvas)
             if settings and count == 1:
                 cv2.setMouseCallback(TITLE, settings.mouse)
-            key = cv2.waitKey(1) & 255
+            key = _preview_key()
             if settings and settings.key(key):
                 key = -1
             if trial and not (settings and settings.editing) and key in (ord("t"), ord("T")):
@@ -268,9 +329,13 @@ def _preview(stream, model, tracker, limit, trial, live_mouse, settings):
             if cv2.getWindowProperty(TITLE, cv2.WND_PROP_VISIBLE) < 1:
                 break
     finally:
-        if settings:
-            settings.pause()
-        cv2.destroyAllWindows()
+        try:
+            if settings:
+                settings.pause()
+            cv2.destroyAllWindows()
+        finally:
+            stream.stop()
+            worker.shutdown(wait=True, cancel_futures=True)
         if count:
             print(f"FPS: {count / (perf_counter()-start):.1f}, "
                   f"detect: {1000*total/count:.1f} ms, dropped: {stream.dropped}")
