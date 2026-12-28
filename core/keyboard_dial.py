@@ -1,0 +1,158 @@
+"""Camera-independent right-hand dial geometry and gesture state."""
+from math import atan2, degrees, hypot, isfinite
+
+from .hand_state import HandState
+from .recognition import FINGERS
+
+DIAL = "dial"
+ROWS = ("dzbpf", "kstnh", "aiueo", "myrwg", ("space", "backspace", "enter", "left", "right"))
+CODES = {(f"{row:02}", str(col)): key for row, keys in enumerate(ROWS, 1)
+         for col, key in enumerate(keys, 1)}
+TRACKED = {5: FINGERS, 3: ("index", "middle", "pinky")}
+# Each tuple is the set of fingers that must be bent. Other tracked fingers must be open.
+BENDS = {
+    5: (("thumb",), ("index",), ("middle",), ("ring",), ("pinky",)),
+    3: (("index",), ("middle",), ("pinky",), ("index", "middle"), ("middle", "pinky")),
+}
+CENTERS = (-40, -20, 0, 20, 40)
+HOLD_MS = 110
+RELEASE_MS = 35
+GAP_MS = 90
+SETTLE_MS = 65
+HYSTERESIS = 2
+DRIFT_LIMIT = 12
+
+
+def palm_angle(hand: HandState, aspect: float) -> float | None:
+    """Clockwise degrees from vertical in the mirrored, aspect-corrected image."""
+    if hand.landmarks is None or not isfinite(aspect) or aspect <= 0:
+        return None
+    wrist, base = hand.landmarks[0], hand.landmarks[9]
+    dx = (base[0] - wrist[0]) * aspect
+    up = wrist[1] - base[1]
+    if not isfinite(dx) or not isfinite(up) or hypot(dx, up) < 1e-5:
+        return None
+    return degrees(atan2(dx, up))
+
+
+def relative(angle, zero):
+    return (angle - zero + 180) % 360 - 180
+
+
+class RightDial:
+    def __init__(self):
+        self.zero = None
+        self.start_angle = None
+        self.start_ms = None
+        self.angle = 0.0
+        self.group = 2
+        self.group_since_ms = None
+        self.bend_angle = None
+        self.bend_ms = None
+        self.last_known_ms = None
+        self.last_bent = ()
+        self.bridging = False
+        self.gap_expired = False
+        self.release_ms = None
+        self.locked = False
+        self.status = "open"
+
+    def begin_drop(self):
+        """Suspend selection during a right-fist stroke, retaining the dial center."""
+        self.locked = True
+        self.bend_angle = self.release_ms = self.last_known_ms = None
+        self.bridging = False
+        self.status = "drop"
+
+    def _calibrate(self, angle, bent, now, arm_ms):
+        if bent != ():
+            self.start_ms = None
+            self.status = "open"
+            return
+        if self.start_ms is None or abs(relative(angle, self.start_angle)) > 6:
+            self.start_ms, self.start_angle = now, angle
+        self.status = "calibrating"
+        if now - self.start_ms >= arm_ms:
+            self.zero = self.start_angle + relative(angle, self.start_angle) / 2
+            self.start_ms = None
+            self.status = "ready"
+
+    def _rotate(self, now):
+        if abs(self.angle - CENTERS[self.group]) > 10 + HYSTERESIS:
+            self.group = min(range(5), key=lambda i: abs(CENTERS[i] - self.angle))
+            self.group_since_ms = now
+
+    def _read_fingers(self, fingers, count, now):
+        """Bridge only compatible readings, measured from the last complete sample."""
+        self.gap_expired = self.bridging and now - self.last_known_ms > GAP_MS
+        names = TRACKED[count]
+        known = [name for name in names if getattr(fingers, name) is not None]
+        if len(known) == len(names):
+            bent = tuple(name for name in names if not getattr(fingers, name))
+            self.last_known_ms, self.last_bent = now, bent
+            self.bridging = False
+        else:
+            bent = None
+            self.bridging = (self.last_known_ms is not None and now - self.last_known_ms <= GAP_MS
+                             and all(getattr(fingers, name) == (name not in self.last_bent)
+                                     for name in known))
+        if self.gap_expired or (bent is None and not self.bridging):
+            if bent is None:
+                self.last_known_ms = None
+            self.bend_angle = None
+            self.start_ms = None
+        return bent
+
+    def update(self, angle, fingers, count, now, arm_ms):
+        """Follow quick turns at bend onset, then lock the group until release."""
+        bent = self._read_fingers(fingers, count, now)
+        if self.zero is None:
+            if self.bridging and self.start_ms is not None and abs(relative(angle, self.start_angle)) <= 6:
+                self.status = "unknown"
+                return None
+            self._calibrate(angle, bent, now, arm_ms)
+            return None
+
+        raw = relative(angle, self.zero)
+        self.angle = max(-50, min(50, raw))
+        if abs(raw) > 55:
+            self.locked = True
+            self.release_ms = None
+            self.status = "range"
+            return None
+        if bent == ():
+            self.bend_angle = None
+            self._rotate(now)
+            if self.release_ms is None:
+                self.release_ms = now
+            if now - self.release_ms >= RELEASE_MS:
+                self.locked = False
+            self.status = "release" if self.locked else "ready"
+            return None
+
+        # The next bend can itself be the first sample after the release interval.
+        if self.release_ms is not None and bent is not None and now - self.release_ms >= RELEASE_MS:
+            self.locked = False
+        self.release_ms = None
+        if self.locked:
+            self.status = "release"
+            return None
+        if bent is None:
+            self.status = "unknown"
+            return None
+        if self.bend_angle is None or now - self.bend_ms <= SETTLE_MS:
+            if self.bend_angle is None:
+                self.bend_ms = now
+            self._rotate(now)
+            self.bend_angle = self.angle
+        if (abs(self.angle - self.bend_angle) > DRIFT_LIMIT
+                or abs(self.angle - CENTERS[self.group]) > 10 + DRIFT_LIMIT):
+            self.locked = True
+            self.status = "drift"
+            return None
+        if bent not in BENDS[count]:
+            self.status = "invalid"
+            return None
+        self.status = "holding"
+        column = BENDS[count].index(bent) + 1
+        return f"{self.group + 1:02}", str(column)

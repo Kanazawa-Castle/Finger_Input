@@ -1,0 +1,455 @@
+import json
+import unittest
+from dataclasses import replace
+from importlib.util import find_spec
+from math import cos, radians, sin
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from core.hand_state import FingerState, HandState
+from core.input_controller import InputController, Recorder
+from core.keyboard import CELLS, KeyboardDecoder
+from core.keyboard_dial import DIAL, palm_angle
+from core.keyboard_fingers import refine_fingers
+from core.mock_data import MockFrames
+
+OPEN = "11111"
+SINGLE = ("01111", "10111", "11011", "11101", "11110")
+THREE = ("?01?1", "?10?1", "?11?0", "?00?1", "?10?0")
+EXPECTED = ("dzbpf", "kstnh", "aiueo", "myrwg", ("space", "backspace", "enter", "left", "right"))
+CAMERA = all(find_spec(name) for name in ("cv2", "mediapipe", "PIL"))
+
+
+def right(angle, bits=OPEN, aspect=16/9, size=0.18):
+    states = {"1": True, "0": False, "?": None}
+    fingers = FingerState(*(states[bit] for bit in bits))
+    points = [(0.52, 0.63, 0)] * 21
+    points[9] = (0.52 + size*sin(radians(angle))/aspect, 0.63 - size*cos(radians(angle)), 0)
+    return HandState("right", fingers, landmarks=tuple(points))
+
+
+def measured(angle=0, aspect=16/9, size=0.18, *, thumb_in=False, index_in=False):
+    """Straight thumb joints and ambiguous index, with separately measured fingertips."""
+    hand = right(angle, "1?111", aspect, size)
+    points = list(hand.landmarks)
+    c, s = cos(radians(angle)), sin(radians(angle))
+    for i, (x, y) in {
+        4: (-0.1 if thumb_in else -0.93, 0.62),
+        5: (-0.4, 0.94), 17: (0.4, 0.94),
+        6: (-0.4, 1.32), 7: (-0.4, 1.56), 8: (-0.4, 1.05 if index_in else 1.8),
+    }.items():
+        points[i] = (0.52 + size*(x*c + y*s)/aspect, 0.63 + size*(x*s - y*c), 0)
+    return replace(hand, landmarks=tuple(points),
+                   finger_angles={"index": (137., 164.), "thumb": (165., 168.)})
+
+
+class TestRightDial(unittest.TestCase):
+    def setUp(self):
+        self.frames = MockFrames()
+        self.log = Recorder()
+        self.io = self.enterContext(InputController(self.log))
+        self.io.set_mode("keyboard")
+        self.decoder = KeyboardDecoder(hands=DIAL)
+
+    def feed(self, angle=0, bits=OPEN, ms=33, **kwargs):
+        hand = right(angle, bits, **kwargs) if angle is not None else None
+        return self.feed_hand(hand, ms, kwargs.get("aspect", 16/9))
+
+    def feed_hand(self, hand, ms=33, aspect=16/9):
+        frame = self.frames.next(right=hand, step_ms=ms)
+        if self.io.update(frame):
+            return self.decoder.process(frame, self.io, aspect=aspect)
+        self.decoder.reset()
+        return None
+
+    def arm(self, center=0, bits=OPEN):
+        self.feed(center, "00000")
+        self.feed(center, bits)
+        self.feed(center, bits, self.decoder.arm_ms-1)
+        self.assertFalse(self.decoder.armed)
+        self.feed(center, bits, 1)
+        self.assertTrue(self.decoder.armed)
+
+    def tap(self, angle, bits, key):
+        self.feed(angle)
+        self.feed(angle, ms=80)
+        self.assertIsNone(self.feed(angle, bits))
+        self.assertEqual(self.decoder.candidate_key, key)
+        self.assertIsNone(self.feed(angle, bits, self.decoder.dial_hold_ms-1))
+        self.assertEqual(self.feed(angle, bits, 1), key)
+        self.assertIsNone(self.feed(angle, bits, 300))
+
+    def test_all_25_keys_both_finger_modes(self):
+        for count, shapes in ((5, SINGLE), (3, THREE)):
+            self.decoder.set_dial_fingers(count)
+            self.arm(center=9, bits=OPEN if count == 5 else "?11?1")
+            for i, row in enumerate(EXPECTED):
+                for bits, key in zip(shapes, row):
+                    with self.subTest(count=count, key=key):
+                        self.tap(9 + (i-2)*20, bits, key)
+        expected = [(action, key) for row in EXPECTED for key in row
+                    for action in ("key_press", "key_release")]
+        self.assertEqual(self.log.events, expected*2)
+
+    def test_aspect_distance_calibration_and_wraparound(self):
+        for aspect in (1, 4/3, 16/9):
+            for size in (0.08, 0.3):
+                self.assertAlmostEqual(palm_angle(right(-27, aspect=aspect, size=size), aspect), -27)
+        self.arm(175)
+        self.tap(-165, SINGLE[0], "m")
+        self.assertAlmostEqual(self.decoder.dial.angle, 20)
+
+    def test_refine_uses_relative_positions_and_preserves_source(self):
+        for aspect, angle, size in ((1, 40, 0.08), (4/3, 0, 0.25), (16/9, -40, 0.15)):
+            for thumb_in, index_in in ((True, False), (False, True), (False, False)):
+                hand = measured(angle, aspect, size, thumb_in=thumb_in, index_in=index_in)
+                result = refine_fingers(hand, aspect)
+                self.assertIs(result.fingers.thumb, not thumb_in)
+                self.assertIs(result.fingers.index, not index_in)
+                self.assertIs(hand.fingers.thumb, True)
+                self.assertIsNone(hand.fingers.index)
+        hand = measured()
+        hand = replace(hand, fingers=replace(hand.fingers, thumb=None))
+        self.assertIs(refine_fingers(hand, 16/9).fingers.thumb, True)
+        for incomplete in (replace(hand, finger_angles=None), replace(hand, landmarks=None),
+                           replace(hand, landmarks=((0, 0, 0),)*21),
+                           replace(hand, finger_angles={"index": (float("nan"), 161.)})):
+            self.assertIs(refine_fingers(incomplete, 16/9), incomplete)
+
+    def test_thumb_and_index_with_camera_geometry(self):
+        self.arm()
+        self.feed_hand(measured(thumb_in=True))
+        self.assertEqual(self.feed_hand(measured(thumb_in=True), 110), "a")
+        self.assertFalse(self.decoder.recognized_frame.right.fingers.thumb)
+        self.feed_hand(measured())
+        self.feed_hand(measured(index_in=True), 40)
+        self.assertEqual(self.feed_hand(measured(index_in=True), 110), "i")
+        self.assertFalse(self.decoder.recognized_frame.right.fingers.index)
+        self.assertEqual(self.log.events, [("key_press", "a"), ("key_release", "a"),
+                                           ("key_press", "i"), ("key_release", "i")])
+
+    def test_brief_unknown_preserves_hold_but_never_confirms(self):
+        self.arm()
+        self.feed(0, SINGLE[1])
+        self.feed(0, SINGLE[1], 70)
+        self.assertIsNone(self.feed(0, "1?111", 40))
+        self.assertEqual(self.decoder.candidate_key, "i")
+        self.assertEqual(self.log.events, [])
+        self.assertEqual(self.feed(0, SINGLE[1], 25), "i")
+
+    def test_contradiction_and_expired_gap_restart_timer(self):
+        self.arm()
+        self.feed(0, SINGLE[1])
+        self.feed(0, "0?111", 30)
+        self.assertIsNone(self.decoder.candidate_key)
+        self.feed(0, SINGLE[1])
+        self.feed(0, SINGLE[1], 70)
+        self.feed(0, "1?111", 45)
+        self.assertIsNone(self.feed(0, SINGLE[1], 46))
+        self.assertIsNone(self.feed(0, SINGLE[1], 109))
+        self.assertEqual(self.feed(0, SINGLE[1], 1), "i")
+
+    def test_turn_during_bend_commits_only_new_group(self):
+        self.arm()
+        self.feed(-20, SINGLE[1])
+        self.assertEqual(self.decoder.candidate_key, "s")
+        self.feed(-40, SINGLE[1], 45)
+        self.assertEqual(self.decoder.candidate_key, "z")
+        self.assertIsNone(self.feed(-40, SINGLE[1], 109))
+        self.assertEqual(self.feed(-40, SINGLE[1], 1), "z")
+        self.assertEqual(self.log.events, [("key_press", "z"), ("key_release", "z")])
+
+    def test_speed_limits_and_switching_layouts(self):
+        self.assertEqual(self.decoder.arm_ms, 300)
+        self.decoder.set_hands(1)
+        self.assertEqual(self.decoder.arm_ms, 0)
+        self.decoder.set_hands(DIAL)
+        self.arm()
+        self.feed(0, SINGLE[1])
+        self.decoder.adjust_dial_hold(-20)
+        self.assertEqual(self.decoder.dial_hold_ms, 90)
+        self.assertIsNone(self.decoder.candidate_key)
+        self.feed(0, SINGLE[1])
+        self.assertIsNone(self.feed(0, SINGLE[1], 89))
+        self.assertEqual(self.feed(0, SINGLE[1], 1), "i")
+        self.decoder.adjust_dial_hold(-1000)
+        self.assertEqual(self.decoder.dial_hold_ms, 70)
+        self.decoder.adjust_dial_hold(1000)
+        self.assertEqual(self.decoder.dial_hold_ms, 300)
+        for invalid in (69, 301):
+            with self.assertRaises(ValueError):
+                KeyboardDecoder(dial_hold_ms=invalid)
+
+    def test_calibration_requires_stable_known_open_hand(self):
+        self.feed()
+        self.feed()
+        self.feed(15, ms=500)
+        self.feed(15, "?1111", 500)
+        self.feed(15, ms=500)
+        self.assertFalse(self.decoder.armed)
+        self.feed(15, ms=500)
+        self.assertTrue(self.decoder.armed)
+        self.assertEqual(self.log.events, [])
+
+    def test_calibration_bridges_only_a_compatible_short_gap(self):
+        self.feed()
+        self.feed()
+        self.feed(ms=260)
+        self.feed(bits="0?111", ms=40)
+        self.feed(ms=20)
+        self.assertFalse(self.decoder.armed)
+        self.feed(ms=260)
+        self.feed(bits="1?111", ms=40)
+        self.assertFalse(self.decoder.armed)
+        self.feed(ms=20)
+        self.assertTrue(self.decoder.armed)
+        self.assertEqual(self.log.events, [])
+
+    def test_hysteresis_lock_and_drift_reject(self):
+        self.arm()
+        for angle, index in [(11, 2), (13, 3), (9, 3), (7, 2), (-11, 2), (-13, 1),
+                             (-31, 1), (-33, 0), (-29, 0), (-27, 1), (-9, 1)]:
+            self.feed(angle)
+            self.assertEqual(self.decoder.dial.group, index)
+        self.feed(-9, SINGLE[1])
+        self.assertEqual(self.feed(-5, SINGLE[1], 200), "s")
+        self.assertEqual(self.decoder.confirmed_code, ("02", "2"))
+        self.feed(20)
+        self.assertIsNone(self.decoder.confirmed_code)
+        self.feed(20, ms=90)
+        self.feed(20, SINGLE[2])
+        self.feed(35, SINGLE[2], 200)
+        self.feed(20, SINGLE[2], 300)
+        self.assertIsNone(self.decoder.candidate_key)
+        self.assertEqual(self.log.events, [("key_press", "s"), ("key_release", "s")])
+
+    def test_repeat_needs_release_and_unknown_resets_hold(self):
+        self.arm()
+        self.tap(0, SINGLE[1], "i")
+        self.feed(0, "1?111")
+        self.feed()
+        self.feed(ms=15)
+        self.feed(0, SINGLE[1], 19)
+        self.feed(0, SINGLE[1], 300)
+        self.assertEqual(len(self.log.events), 2)
+        self.feed()
+        self.feed(ms=80)
+        self.feed(0, SINGLE[1])
+        self.feed(0, "1?111", 180)
+        self.feed(0, SINGLE[1])
+        self.assertIsNone(self.feed(0, SINGLE[1], 109))
+        self.assertEqual(self.feed(0, SINGLE[1], 1), "i")
+
+    def test_two_finger_transition_restarts_timer(self):
+        self.decoder.set_dial_fingers(3)
+        self.arm()
+        self.feed(0, THREE[0])
+        self.feed(0, THREE[3], 150)
+        self.assertIsNone(self.feed(0, THREE[3], 109))
+        self.assertEqual(self.feed(0, THREE[3], 1), "e")
+
+    def test_missing_data_range_and_switch_cancel_input(self):
+        self.arm()
+        self.feed(60)
+        self.feed(50, SINGLE[2])
+        self.feed(50, SINGLE[2], 250)
+        self.feed(0, size=0)
+        self.assertFalse(self.decoder.armed)
+        self.arm()
+        self.feed(0, SINGLE[1])
+        self.feed(None)
+        self.feed(0, SINGLE[1], 250)
+        self.assertFalse(self.decoder.armed)
+        self.arm()
+        self.feed(0, SINGLE[1])
+        self.decoder.set_dial_fingers(3)
+        self.assertFalse(self.decoder.armed)
+        self.assertIsNone(self.decoder.candidate_key)
+        self.arm()
+        self.feed(0, THREE[0])
+        self.decoder.set_hands(1)
+        self.decoder.set_hands(DIAL)
+        self.assertIsNone(self.decoder.dial.zero)
+        self.assertEqual(self.log.events, [])
+        with self.assertRaises(ValueError):
+            self.decoder.set_dial_fingers(4)
+
+    def test_custom_and_empty_cells(self):
+        self.decoder.set_layout(DIAL, {("03", "1"): "q"})
+        self.arm()
+        self.tap(0, SINGLE[2], None)
+        self.tap(0, SINGLE[0], "q")
+        self.assertEqual(self.log.events, [("key_press", "q"), ("key_release", "q")])
+
+    @unittest.skipUnless(CAMERA, "Camera dependencies are optional")
+    def test_migrate_old_layouts_and_save_only_three_modes(self):
+        from core.keyboard import BINARY_CODES, DEFAULTS, TWO_HAND_CODES
+        from examples.keyboard_settings import KeyboardSettings, read_layouts
+
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "keys.json"
+            old_grid = [TWO_HAND_CODES.get(code) for code in CELLS[2]]
+            for old in (
+                {"version": 1, "1": ["x"]*25, "2": old_grid},
+                {"version": 2, "1": list(BINARY_CODES.values()), "2": ["y"]*29,
+                 "4": ["x"]*25, "5": old_grid, "dial": ["z"]*25},
+                {"version": 3, "1": [DEFAULTS[1].get(code) for code in CELLS[1]], "2": old_grid,
+                 "4": ["x"]*25, "5": ["y"]*36, "6": ["z"]*29, "dial": ["z"]*25},
+            ):
+                path.write_text(json.dumps(old))
+                layouts = read_layouts(path)
+                self.assertEqual(layouts[1], DEFAULTS[1])
+                self.assertEqual(layouts[2], DEFAULTS[2])
+                self.assertEqual(layouts[DIAL], DEFAULTS[DIAL] if old["version"] == 1
+                                 else dict.fromkeys(CELLS[DIAL], "z"))
+            old["1"][0] = "9"
+            old["2"][0] = "8"
+            path.write_text(json.dumps(old))
+            editor = KeyboardSettings(self.decoder, path)
+            editor.open()
+            editor.render(1004, 698)
+            self.assertEqual(sum(action == "select" for _, action, _ in editor.targets), 25)
+            editor.assign("7")
+            editor.save()
+            self.assertEqual(set(json.loads(path.read_text())), {"version", "1", "2", "dial"})
+            fresh = KeyboardDecoder(hands=DIAL)
+            KeyboardSettings(fresh, path)
+            self.assertEqual(fresh.key_for(("01", "1")), "7")
+            self.assertEqual(fresh.bindings(1)["binary", "00001"], "9")
+            self.assertEqual(fresh.bindings(2)["00001", "00001"], "8")
+
+    @unittest.skipUnless(CAMERA, "Camera dependencies are optional")
+    def test_camera_switch_to_dial_click_three_fingers_and_open_settings(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import cv2
+        import numpy as np
+        from examples import keyboard_camera as camera
+        from examples.camera_trial import CameraTrial
+
+        # Use a wide image where -20 degrees would be decoded incorrectly
+        # without aspect correction. Only the right hand is present.
+        sequence = [
+            (0, OPEN, 33), (0, OPEN, 33), (0, THREE[0], 33),
+            (0, "?11?1", 33), (0, "?11?1", 500), (-20, "?11?1", 33),
+            (-20, THREE[0], 33), (-20, THREE[0], 200), (0, OPEN, 33),
+            (0, OPEN, 500), (0, SINGLE[0], 33), (0, SINGLE[0], 250),
+        ]
+        data = [self.frames.next(right=right(angle, bits), step_ms=ms)
+                for angle, bits, ms in sequence]
+        clock = iter(frame.timestamp_ms for frame in data)
+        trial = CameraTrial("keyboard", clock_ms=clock.__next__)
+        image = np.zeros((540, 960, 3), dtype=np.uint8)
+        args = SimpleNamespace(camera=0, hands=1, device="cpu", frames=len(data))
+        with (TemporaryDirectory() as tmp, trial.io, patch.object(camera, "camera_preview") as preview,
+              patch.object(camera, "LatestFrame") as stream, patch.object(camera, "cv2") as cv):
+            stream.return_value.__enter__.return_value.take.side_effect = [
+                (frame.timestamp_ms, image) for frame in data]
+            preview.detect.side_effect = data
+            preview.render.return_value = np.zeros((540, 1324, 3), dtype=np.uint8)
+            cv.flip.return_value = image
+            cv.EVENT_LBUTTONDOWN = cv2.EVENT_LBUTTONDOWN
+            cv.getWindowProperty.return_value = 1
+
+            def poll(_):
+                n = cv.waitKey.call_count
+                callback = cv.setMouseCallback.call_args.args[1]
+                if n == 1:
+                    return ord("3")
+                if n in (2, 8):
+                    # The 1080-wide panel is centered in the 1324-wide preview.
+                    callback(cv2.EVENT_LBUTTONDOWN, 122 + (515 if n == 2 else 630), 33, 0, None)
+                return -1
+
+            cv.waitKey.side_effect = poll
+            camera.preview(args, trial.io, trial=trial, settings_path=Path(tmp) / "keys.json")
+        self.assertEqual(trial.log.events, [("key_press", "k"), ("key_release", "k")])
+        self.assertEqual(cv.imshow.call_count, len(data))
+
+    @unittest.skipUnless(CAMERA, "Camera dependencies are optional")
+    def test_needle_filters_small_jitter_but_follows_large_turn_immediately(self):
+        from examples.keyboard_dial import DialDisplay
+
+        view = DialDisplay()
+        self.arm()
+        dial = self.decoder.dial
+        self.assertEqual(view._display_angle(dial, 0), 0)
+        self.feed(2)
+        shown = view._display_angle(dial, 33)
+        self.assertGreater(shown, 0)
+        self.assertLess(shown, 2)
+        self.assertAlmostEqual(dial.angle, 2)
+        self.feed(-40)
+        self.assertAlmostEqual(view._display_angle(dial, 66), -40)
+        self.decoder.reset()
+        self.assertEqual(view._display_angle(self.decoder.dial, 99), 0)
+
+    @unittest.skipUnless(CAMERA, "Camera dependencies are optional")
+    def test_dial_surround_matches_keyboard_colors_and_keeps_camera_color(self):
+        import numpy as np
+        from PIL import ImageColor
+        from examples.keyboard_dial import DialDisplay, WIDTH, HEIGHT
+        from examples.keyboard_display import AMBER, BACKGROUND, CARD, GREEN, KeyboardDisplay
+
+        self.arm()
+        self.feed(0, SINGLE[1])
+        self.feed(0, SINGLE[1], 60)
+        display = KeyboardDisplay(live=False)
+        display.confirm("a")
+        image = np.full((360, 640, 3), (71, 49, 12), dtype=np.uint8)
+        preview = DialDisplay()
+        view = preview.render(image, self.frames.previous, self.decoder, display, WIDTH, HEIGHT)
+
+        def bgr(color):
+            return ImageColor.getrgb(color)[::-1]
+
+        self.assertTupleEqual(tuple(view[10, 10]), bgr(BACKGROUND))
+        self.assertTupleEqual(tuple(view[380, 830]), bgr(CARD))
+        self.assertTupleEqual(tuple(view[355, 800]), bgr(AMBER))
+        self.assertTupleEqual(tuple(view[130, 790]), (71, 49, 12))
+        for x, color in ((830, AMBER), (982, GREEN)):
+            card = view[375:455, x-65:x+65]
+            self.assertTrue(np.any(np.all(card == bgr(color), axis=2)))
+        wide = preview.render(image, self.frames.previous, self.decoder, display, WIDTH+100, HEIGHT)
+        self.assertTupleEqual(tuple(wide[100, 0]), bgr(BACKGROUND))
+        np.testing.assert_array_equal(wide[:, 50:-50], view)
+
+    @unittest.skipUnless(CAMERA, "Camera dependencies are optional")
+    def test_candidates_stay_above_each_square_and_highlight_only_confirmation(self):
+        import numpy as np
+        from examples.keyboard_dial import DialDisplay, WIDTH, HEIGHT, positions
+        from examples.keyboard_display import KeyboardDisplay
+
+        display = KeyboardDisplay(live=False)
+        dial = DialDisplay()
+        image = np.zeros((360, 640, 3), dtype=np.uint8)
+        self.arm()
+        for i in range(5):
+            angle = (i-2)*20
+            self.feed(angle)
+            self.feed(angle, ms=250)
+            boxes, keys = positions(i, 250)
+            self.assertEqual(boxes[i][0], keys[2][0])
+            self.assertGreater(keys[0][0], 26)
+            self.assertLess(keys[-1][0]+26, 736)
+            self.assertGreater(keys[2][1]-26, 65)
+            for x, y in boxes:
+                for kx, ky in keys:
+                    if abs(kx-x) < 66:
+                        self.assertLess(ky+46, y-39)
+            x, y = keys[1]
+            before = dial.render(image, self.frames.previous, self.decoder, display, WIDTH, HEIGHT)
+            self.tap(angle, SINGLE[1], EXPECTED[i][1])
+            after = dial.render(image, self.frames.previous, self.decoder, display, WIDTH, HEIGHT)
+            self.assertLess(before[y-17, x-17, 0], 100)
+            self.assertEqual(after[y-17, x-17, 0], 255)
+            for view in (before, after):
+                face = view[66:630, :736]
+                self.assertTrue(np.array_equal(face[:, :, 0], face[:, :, 1]))
+                self.assertTrue(np.array_equal(face[:, :, 1], face[:, :, 2]))
+            self.feed(angle)
+            self.assertEqual(self.decoder.confirmed_code, (f"{i+1:02}", "2"))
+
+
+if __name__ == "__main__":
+    unittest.main()

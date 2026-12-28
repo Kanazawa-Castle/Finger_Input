@@ -201,6 +201,12 @@ class TestCore(unittest.TestCase):
         with patch.dict(sys.modules, pynput=fake), patch.object(sys, "platform", "win32"):
             with windows_input() as self.io:
                 self.activate("keyboard")
+                self.assertTrue(self.io.key_tap("ime_on"))
+                keyboard.KeyCode.from_vk.assert_called_with(0x16)
+                device = keyboard.Controller.return_value
+                device.press.assert_called_once_with(keyboard.KeyCode.from_vk.return_value)
+                device.release.assert_called_once_with(keyboard.KeyCode.from_vk.return_value)
+                device.reset_mock()
                 self.io.key_press("a")
                 self.io.set_mode("mouse")
                 keyboard.Controller.return_value.release.assert_called_once_with("a")

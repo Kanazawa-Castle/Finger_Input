@@ -14,7 +14,7 @@ python -m unittest discover -s tests -v
 
 - B は examples/keyboard_example.py を参考に左右の fingers を読み、判定結果に応じて io.key_* を呼ぶ。必要な手や指が不明なら押下継続を避け、io.release_all() で解放する。
 - C は examples/mouse_example.py を参考に palm_position と movement_delta を読み、画面用の整数に変換後に io.mouse_* を呼ぶ。delta が None なら移動しない。
-- 上記のサンプルのキーと移動量は API 確認用の固定値。B のカメラ入力には[片手・両手の2配列](keyboard-layout.md)を使う。
+- 上記のサンプルのキーと移動量は API 確認用の固定値。B のカメラ入力には[片手・両手・右手ダイヤル](keyboard-layout.md)を使う。
 - 統合時は A が一つの io とフレームを管理する。毎回 io.update(frame) を一度呼び、True の場合だけ該当モードの担当処理へ渡す。消失時にも空のフレームを渡す。
 
 ## 担当別のコード例
@@ -32,11 +32,27 @@ python -m unittest discover -s tests -v
 
 ### B さん向け：左右の指を読む
 
-以下は両手のフィールドを読む API の例。実際の `examples.keyboard_camera` は `core.keyboard.KeyboardDecoder(hands=1)` が既定。プレビューの 1・2 で `set_hands(1)`・`set_hands(2)` を呼ぶ。配列の変更時は再開の合図が必要で、追跡リセット時も選択した配列を維持する。どちらも共通の操作モードは `keyboard` のまま。
+以下は両手のフィールドを読む API の例。実際の `examples.keyboard_camera` は `core.keyboard.KeyboardDecoder(hands=1)` が既定。プレビューの 1・2 はその整数を `set_hands` に渡し、3 は `set_hands("dial")` を呼ぶ。切り替え時は未確定の候補と動作履歴を消す。追跡リセット時も選択した配列を維持する。共通の操作モードは `keyboard` のまま。
 
-両手モードは旧配列を復元し、両手の5指で行と列を決定する。どちらかの手がなければ入力しない。片手モードは `index`、`middle`、`pinky` とグーの保持時間で文字を選び、右人差し指で補助の行に切り替える。左右とも `thumb` と `ring` は不明でもよい。カメラとの距離による影響を抑えるため、文字の選択に手の位置は使わない。
+画像の縦横比による判定のずれを防ぐため、カメラ側で `decoder.process(frame, io, aspect=width / height)` と指定する。引数は省略可能で既定値は 1.0。全配列で `landmarks` と該当指の `finger_angles` があれば、関節角度で不明な指を指先の伸びで補い、関節が伸びたまま掌側に倒した親指も曲げとして扱う。プレビューには判定に使った `decoder.recognized_frame` を使える。元のフレームを変更せず、共通の認識処理やマウスの判定に影響を与えない。
 
-片手モードの Enter は左手を開いて右のこぶしを振り下ろし、停止したときに1回送る。右手の `movement_delta` を `landmarks` の手首と中指の付け根の画像上の距離で割り、見かけの手の大きさに合わせる。どちらかが不明なら動きの履歴を破棄する。右手の出入りで `update` が False になった場合も候補を破棄し、再開には左手を開く。共通の `HandFrame` と `InputController` の仕様は維持している。
+[右手ダイヤル](keyboard-dial.md)は右手の `landmarks[0]`、`landmarks[9]` と `fingers` を使う。`set_dial_fingers(3)` は親指と薬指を無視し、既定の `set_dial_fingers(5)` は5指を判定する。配列のキーはグループと列の文字列の組（例として `("03", "1")` は既定で a）。既存の設定ファイルに dial がなければダイヤルだけ初期値を使う。
+
+1・2は開始ポーズを省き、最初の READY フレームから文字候補を受け付ける。`arm_ms` は1・2で常に0、ダイヤルの正面設定では既定300ミリ秒。ダイヤルの確定時間は `dial_hold_ms`（既定110、範囲70〜300）で指定し、`adjust_dial_hold(change_ms)` で範囲内に調整できる。調整時には未確定の候補を破棄する。片手・両手の確定時間は引き続き `debounce_ms`（既定250）を使う。
+
+`decoder.bindings(hands)` は選択した配列のコピーを返す。`decoder.set_layout(hands, keys)` でそのモードの割り当て全体を置き換える。キーは `core.keyboard.CELLS[hands]` の組、値は `ASSIGNABLE` の入力名で、省略したマスは未割り当てになる。組み込みプレビューが設定を読み込み、単独で生成したデコーダーは従来どおり初期配列を使う。変更はインスタンス内に限定し、既存のハンドラーや共通 API の呼び出し方を維持する。
+
+片手の `binary_value(frame)` は左手の曲げた親指から順に1・2・4・8・16を足す。必要な手や指が不明なら None。手の高さは使わない。割り当ては `("binary", "00001")` から `("binary", "11101")` まで。1の初期値では c・f・j・l・q・v・x を未割り当てにし、ほかの文字の手形を維持する。開いた手（0）で同じ文字の再入力を許可し、30・31は文字にしない。
+
+**互換性**　両手は左手で行、右手で列を選ぶ6×6に統一した。2のキーは左右の手形の組（例 `("00001", "01100")` が f）。従来の英字26文字の位置を保ち、空きマスに日本語の変換・編集用の Space、Backspace、Enter を加えた。モード4・5・6は廃止し、`set_hands` と `set_layout` は 1・2・`"dial"` だけを受け付ける。両手二進数の廃止に伴い `binary_value` の第2引数も廃止した。
+
+設定ファイルは version 1 の2、version 2 の5、version 3 の2から6×6配列を引き継ぐ。初期英字配列のままなら編集キーを追加し、変更済みなら保持する。version 2 以降の片手のカスタマイズと既存のダイヤルも引き継ぐ。保存時は現行の3配列だけを version 4 で書き出す。以前のプレビューは version 4 を読めない。
+
+右手の振り下ろしは通常のキー判定より優先する。握りと再開の両方で親指を無視する。他の4指のうち3本以上が曲がり、残りが伸びていないときに握りと判定する。右手の `movement_delta` と手首から中指の付け根までの長さを縦横比で補正し、握ったまま速い下降を2回以上検出してから停止した場合だけ1回送る。動作中の文字候補を破棄し、再度の振り下ろしには右手を開く。共通の `HandFrame` に変更はない。
+
+`examples.keyboard_camera --live` は従来の `examples.keyboard_live` と同じ Windows 出力を使う。プレビュー自身が前面の間は送信を止めて候補を消し、ショートカットの誤作動を防ぐ。通常起動は Recorder を使い、`--handler` と `--live` は併用できない。
+
+`--romaji` は組み込みの `KeyboardDecoder(romaji=True)` を使う。既定は False。有効時は最初の英字の前に `io.key_tap("ime_on")` を実行し、以降は通常のキーを送る。入力先のウィンドウが変わると候補を破棄し、次の英字の前に再び IME オンを送る。変換・確定は入力先の日本語 IME に任せる。
 
 `frame.left.fingers.index` は「この時刻の → 左手の → 指の状態のうち → 人差し指」を表す。手があるか確かめてから指を読む。
 
@@ -215,7 +231,7 @@ core.input_controller の Recorder() を作り、with InputController(log) as io
 |release_all()|None。管理中の押下を逆順に解放。失敗時も残りを試し、停止して ExceptionGroup を送出。失敗した項目は再試行可能|
 |emergency_stop()|None。停止を固定し、待機・全解放。解除 API は設けず明示的な新規起動が必要|
 
-キーは半角小文字 a～z、数字、ctrl / shift / alt / enter / space / backspace / tab / esc / left / right / up / down / delete。ボタンは left / middle / right。F12 は停止専用。操作の True は受付を示し、重複押下・未保持の解放は何もしない。待機中、別モード、停止中、有効フレームなしでは False。OS への到達保証はない。送信例外は停止・解放して伝播する。
+キーは半角小文字 a～z、数字、ctrl / shift / alt / enter / space / backspace / tab / esc / left / right / up / down / delete / ime_on。日本語入力開始時に有効な IME をオフにしないため、Windows の [VK_IME_ON](https://learn.microsoft.com/en-us/windows/win32/inputdev/virtual-key-codes)（0x16）に対応する ime_on を追加した。既存キーと呼び出し方法は変わらない。ボタンは left / middle / right。F12 は停止専用。操作の True は受付を示し、重複押下・未保持の解放は何もしない。待機中、別モード、停止中、有効フレームなしでは False。OS への到達保証はない。送信例外は停止・解放して伝播する。
 
 ### フレームの順序と再接続
 
