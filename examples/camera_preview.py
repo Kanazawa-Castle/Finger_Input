@@ -133,7 +133,8 @@ def detect(model, tracker, image, timestamp, rgb_buffer=None, region=None):
     result = model.detect_for_video(source, timestamp)
     if region is not None:
         _restore_landmarks(result.hand_landmarks, region)
-    return tracker.convert(result, timestamp, mirrored=True)
+    size = region[3:] if region is not None else (image.shape[1], image.shape[0])
+    return tracker.convert(result, timestamp, mirrored=True, image_size=size)
 
 
 def render(image, frame, footer=()):

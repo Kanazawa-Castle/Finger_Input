@@ -1,4 +1,5 @@
 """Convert mirrored MediaPipe detections to the shared interface."""
+from dataclasses import replace
 from math import acos, degrees, dist, expm1, hypot, isfinite
 
 from .hand_state import FingerContacts, FingerState, HandFrame, HandState
@@ -19,6 +20,27 @@ def _tip_and_pad(world, index, width):
     return tip, tuple(t + fraction * (j - t) for t, j in zip(tip, joint))
 
 
+def _looks_like_pinch(world, tip, width):
+    """Trust projected proximity only for two opposing, converging fingertips."""
+    if tip not in (8, 12):
+        return False
+    a, b = world[4], world[tip]
+    gap = dist(a[:2], b[:2])
+    if gap > 0.22 * width or abs(a[2] - b[2]) > width:
+        return False
+    # A folded hand also projects overlapping tips. Require a free finger.
+    if not any(dist(world[0], world[i]) > 1.3 * dist(world[0], world[i - 3])
+               for i in (8, 12, 16, 20) if i != tip):
+        return False
+    p, q = world[3], world[tip - 1]
+    if dist(p[:2], q[:2]) < gap + 0.12 * width:
+        return False
+    ax, ay = a[0] - p[0], a[1] - p[1]
+    bx, by = b[0] - q[0], b[1] - q[1]
+    lengths = hypot(ax, ay) * hypot(bx, by)
+    return lengths > 0 and ax * bx + ay * by < -0.2 * lengths
+
+
 def contact_distances(world):
     """Palm-width units. Downweight estimated depth but reject large depth gaps."""
     if len(world) != 21:
@@ -30,11 +52,37 @@ def contact_distances(world):
     distances = {}
     for pair, tip in CONTACT_TIPS.items():
         other = _tip_and_pad(world, tip, width)
-        ratio = min(hypot(a[0]-b[0], a[1]-b[1], 0.65 * (a[2]-b[2]))
+        weight = 0.28 if _looks_like_pinch(world, tip, width) else 0.65
+        ratio = min(hypot(a[0]-b[0], a[1]-b[1], weight * (a[2]-b[2]))
                     for a in thumb for b in other) / width
         if isfinite(ratio):
             distances[pair] = ratio
     return distances
+
+
+def _pixel_gap(points, image_size, i, j):
+    return hypot((points[i][0] - points[j][0]) * image_size[0],
+                 (points[i][1] - points[j][1]) * image_size[1])
+
+
+def _refine_pinch(distances, points, image_size):
+    """Check one uncertain pinch using the same frame's pixel geometry."""
+    # Never turn an existing single contact into a two-finger contact.
+    for pair, other in (("thumb_index", "thumb_middle"), ("thumb_middle", "thumb_index")):
+        ratio = distances.get(pair, 0)
+        if not CONTACT_ON < ratio <= 0.85 or distances.get(other, 0) < CONTACT_OFF:
+            continue
+        palm = _pixel_gap(points, image_size, 0, 9)
+        if not isfinite(palm) or palm < 40:
+            return
+        tip, free = CONTACT_TIPS[pair], CONTACT_TIPS[other]
+        separation = _pixel_gap(points, image_size, 4, tip) / palm
+        # Map 20% of the projected palm length to the usual contact threshold.
+        if (separation <= 0.22
+                and _pixel_gap(points, image_size, 3, tip - 1) >= (separation + 0.18) * palm
+                and _pixel_gap(points, image_size, 4, free) >= 0.8 * palm):
+            distances[pair] = min(ratio, CONTACT_ON * (separation / 0.20))
+            return
 
 
 def _classify(distances, previous):
@@ -52,6 +100,26 @@ def _classify(distances, previous):
 
 def finger_contacts(world, previous=None):
     return _classify(contact_distances(world), previous)
+
+
+def _guard_single_contact(contacts, previous, fingers, points, image_size):
+    """Mark ambiguous onsets unknown, without buffering motion or releases."""
+    index, middle = contacts.thumb_index, contacts.thumb_middle
+    if (index is True) == (middle is True):
+        return contacts
+    if previous and (previous.thumb_index or previous.thumb_middle):
+        return contacts
+
+    # In a fist the thumb may rest across several folded fingers.
+    pose = (fingers.index, fingers.middle, fingers.ring, fingers.pinky)
+    gripping = True not in pose and pose.count(False) >= 3
+    palm = _pixel_gap(points, image_size, 0, 9)
+    if gripping or (palm >= 40 and
+                    _pixel_gap(points, image_size, 4, 8 if index else 12) > 0.45 * palm):
+        if index:
+            return replace(contacts, thumb_index=None)
+        return replace(contacts, thumb_middle=None)
+    return contacts
 
 
 def _angle(a, b, c):
@@ -190,7 +258,8 @@ class HandTracker:
     def __init__(self):
         self.previous = HandFrame(-1, -1)
 
-    def convert(self, result, timestamp_ms: int, *, mirrored: bool = False) -> HandFrame:
+    def convert(self, result, timestamp_ms: int, *, mirrored: bool = False,
+                image_size: tuple[int, int] | None = None) -> HandFrame:
         """Correct labels for mirrored inference without reflecting coordinates again."""
         prev = self.previous
         if timestamp_ms <= prev.timestamp_ms:
@@ -222,7 +291,13 @@ class HandTracker:
                 palm = _smooth_palm(old.palm_position, palm, timestamp_ms - prev.timestamp_ms,
                                     old.movement_delta)
             distances = contact_distances(coords)
-            contacts = _classify(distances, None if reset else old.finger_contacts)
+            if image_size is not None:
+                _refine_pinch(distances, points, image_size)
+            previous_contacts = None if reset else old.finger_contacts
+            contacts = _classify(distances, previous_contacts)
+            if image_size is not None and (contacts.thumb_index or contacts.thumb_middle):
+                contacts = _guard_single_contact(contacts, previous_contacts, fingers,
+                                                 points, image_size)
             delta = None if reset else (palm[0] - old.palm_position[0],
                                         palm[1] - old.palm_position[1])
             hands[side] = HandState(side, fingers=fingers, landmarks=points,
