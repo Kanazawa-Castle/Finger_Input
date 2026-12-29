@@ -2,7 +2,7 @@ from dataclasses import dataclass, field
 from typing import Literal
 
 Side = Literal["left", "right"]
-Mode = Literal["standby", "keyboard", "mouse"]
+Mode = Literal["standby", "keyboard", "mouse", "combined"]
 Point = tuple[float, float]
 
 

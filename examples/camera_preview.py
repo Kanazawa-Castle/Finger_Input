@@ -209,7 +209,7 @@ def _configure_capture(camera):
 
 
 def run(index, limit, trial=None, *, device="auto", live_mouse=None, settings=None, mic=False,
-        far=None, follow=False, preview=True):
+        far=None, follow=False, preview=True, app=None):
     tracker = HandTracker()
     audio_session = nullcontext()
     if mic:
@@ -233,7 +233,7 @@ def run(index, limit, trial=None, *, device="auto", live_mouse=None, settings=No
         session = settings.session(live_mouse or trial.io) if settings else nullcontext()
         with LatestFrame(camera, exposure) as stream, session, audio_session as audio:
             _preview(stream, model, tracker, limit, trial, live_mouse, settings, audio, far, follow,
-                     preview=preview)
+                     preview=preview, app=app)
         if isinstance(stream.capture_fps, float):
             print(f"Camera FPS: {stream.capture_fps:.2f}")
 
@@ -376,10 +376,11 @@ class _Recognizer:
 
 
 def _preview(stream, model, tracker, limit, trial, live_mouse, settings, audio=None, far=None,
-             follow=False, *, preview=True):
+             follow=False, *, preview=True, app=None):
     if audio is not None:
         from dataclasses import replace
     lock = settings.cursor.lock if settings else nullcontext()
+    controls = app if app is not None else settings
     count = seen = both = 0
     total = 0
     start = None
@@ -392,7 +393,7 @@ def _preview(stream, model, tracker, limit, trial, live_mouse, settings, audio=N
     try:
         if worker:
             pending = worker.submit(recognizer.recognize, None)
-        else:
+        elif app is None:
             print("LIVE MOUSE / F12: stop" if live_mouse is not None else
                   "Recorder only / Ctrl+C: stop", flush=True)
         while True:
@@ -410,7 +411,8 @@ def _preview(stream, model, tracker, limit, trial, live_mouse, settings, audio=N
             count += 1
             seen += bool(frame.left or frame.right)
             both += bool(frame.left and frame.right)
-            if live_mouse is not None and not live_mouse.state.running:
+            if ((live_mouse is not None and not live_mouse.state.running)
+                    or (app is not None and not app.io.state.running)):
                 break
             if worker and (not limit or count < limit):
                 # Never write into the displayed image. Follow mode keeps its
@@ -418,7 +420,11 @@ def _preview(stream, model, tracker, limit, trial, live_mouse, settings, audio=N
                 pending = worker.submit(recognizer.recognize, None if follow else spare)
             with lock:
                 ready = False
-                if settings and settings.editing:
+                if app is not None:
+                    aspect = region[3] / region[4] if region else image.shape[1] / image.shape[0]
+                    app.process(frame, aspect)
+                    footer = ()
+                elif settings and settings.editing:
                     footer = ("PAUSED / Mouse settings", "Tab: Switch   +/-: Adjust   R: Reset   Enter: Save   Esc: Cancel")
                 elif live_mouse is not None:
                     ready = live_mouse.update(frame, camera_connected=True)
@@ -453,14 +459,17 @@ def _preview(stream, model, tracker, limit, trial, live_mouse, settings, audio=N
                 if image.shape[0] != 540:
                     image = cv2.resize(image, (540, 540))
                 footer = (*footer, f"FAR {far[0]:g}x | Keep entire hand inside the square")
-            canvas = render(image, settings.preview(frame) if settings else frame, footer)
+            if app is not None:
+                canvas = app.render(image, frame, footer)
+            else:
+                canvas = render(image, settings.preview(frame) if settings else frame, footer)
             if settings:
                 settings.draw(canvas, FONT, SMALL, JP)
             cv2.imshow(TITLE, canvas)
-            if settings and count == 1:
-                cv2.setMouseCallback(TITLE, settings.mouse)
+            if count == 1 and controls:
+                cv2.setMouseCallback(TITLE, controls.mouse)
             key = _preview_key()
-            if settings and settings.key(key):
+            if controls and controls.key(key):
                 key = -1
             if trial and not (settings and settings.editing) and key in (ord("t"), ord("T")):
                 trial.probe()
@@ -471,6 +480,8 @@ def _preview(stream, model, tracker, limit, trial, live_mouse, settings, audio=N
                 break
     finally:
         try:
+            if app is not None:
+                app.select(0)
             if settings:
                 settings.pause()
             if preview:
@@ -497,8 +508,14 @@ def main(mode=None):
     if mode:
         parser.add_argument("--preview", action=argparse.BooleanOptionalAction,
                             help="Show camera and controls (on for tests, off for live input)")
-        options = parser.add_mutually_exclusive_group()
-        options.add_argument("--handler", help="Trusted local module:function accepting (frame, io)")
+        if mode == "integrated":
+            parser.add_argument("--romaji", action="store_true", help="Use Japanese romaji input")
+            parser.add_argument("--live", action="store_true", help="Enable Windows input (F12 stops)")
+            parser.add_argument("--start", type=int, choices=range(4), default=1,
+                                help="0 standby, 1 left, 2 grid, 3 dial; mouse active with all layouts")
+        else:
+            options = parser.add_mutually_exclusive_group()
+            options.add_argument("--handler", help="Trusted local module:function accepting (frame, io)")
         if mode == "mouse":
             parser.add_argument("--sensitivity", type=float,
                                 help="Override saved cursor speed (0.1 to 10, default 1)")
@@ -526,8 +543,12 @@ def main(mode=None):
         if mode is None:
             run(args.camera, args.frames, **capture)
             return
-        live = mode == "mouse" and args.live
+        live = mode in ("mouse", "integrated") and args.live
         capture["preview"] = not live if args.preview is None else args.preview
+        if mode == "integrated":
+            from .integrated import run_integrated
+            run_integrated(args, capture)
+            return
         settings = None
         if mode == "mouse" and args.handler in (None, "mouse.handler:handle_mouse"):
             from .mouse_settings import MouseSettings

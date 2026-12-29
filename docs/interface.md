@@ -17,6 +17,12 @@ python -m unittest discover -s tests -v
 - 上記のサンプルのキーと移動量は API 確認用の固定値。B のカメラ入力には[片手・両手・右手ダイヤル](keyboard-layout.md)を使う。
 - 統合時は A が一つの io とフレームを管理する。毎回 io.update(frame) を一度呼び、True の場合だけ該当モードの担当処理へ渡す。消失時にも空のフレームを渡す。
 
+### 統合版の入力経路
+
+`python -m examples.integrated` では `examples.camera_preview` のカメラ取得・認識ループを共有し、`IntegratedInput.process` が待機中も各フレームを1回だけ `io.update` に渡す。0 は `standby`、1〜3 は `combined`。初期配列は左手入力。右手のマウス操作とキー入力を同一フレームで受け付けるため、共通の Mode に `combined` を追加した。従来の単独モードの権限は変わらない。モードを列挙するコードは新しい値にも対応すること。両手配列は左手が行を選んでいる場合のみ右手のピースを列選択として扱い、マウスを休止する。キーボードには座標の基準画像の縦横比（幅 / 高さ）を渡す。追尾中は元画像の比率を使う。
+
+切り替え時はカーソルのロック内で `MouseSettings.pause()` を呼び、待機モードに戻してから `KeyboardDecoder.reset()` で未確定の候補を破棄する。カメラ、HandTracker、フレーム番号、取得時刻は継続する。B・C の単独版と共通 API の呼び出し規約は維持する。
+
 ## 担当別のコード例
 
 下の例はそれぞれ単独で実行できる。リポジトリ直下に Python ファイルとして保存して試す。どちらも PC に操作を送らない。
@@ -162,7 +168,7 @@ core.hand_state のデータ型と以下の公開名を認識エンジン差し�
 ||stable_duration_ms|int?|同じ形の継続時間 ms|
 ||tracking_reset|bool?|初検出・再検出・追跡切断時は True、継続時は False|
 |FingerState|thumb, index, middle, ring, pinky|bool?|親指から小指の順。True は伸び、False は曲げ、None は不明。is True / is False で判定|
-|SystemState|mode|Literal["standby", "keyboard", "mouse"]|現在の操作モード。初期値 standby|
+|SystemState|mode|Literal["standby", "keyboard", "mouse", "combined"]|現在の操作モード。初期値 standby|
 ||running|bool|セッション稼働中。初期値 True、終了・緊急停止で False|
 ||emergency_stopped|bool|緊急停止済み。初期値 False|
 ||camera_connected|bool?|接続 True、切断 False、仮データ・不明 None|
