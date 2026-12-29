@@ -49,6 +49,22 @@ class MouseGestures(unittest.TestCase):
             ("mouse_press", "left"), ("mouse_release", "left"),
             ("mouse_press", "right"), ("mouse_release", "right")])
 
+    def test_click_ignores_approach_pinch_jitter_and_reentry(self):
+        for left, pair in [(True, "thumb_index"), (False, "thumb_middle")]:
+            self.point(0.5, 0.5)
+            self.point(0.5, 0.5)
+            near = HandState("right", PEACE, movement_delta=(0.04, 0.02),
+                             contact_distances={pair: 0.5})
+            self.trial.update(self.frames.next(right=near))
+            self.contact(left, not left, (0.05, 0))
+            self.contact(left, not left, (0.04, 0), step_ms=70)
+            self.contact(left, not left, (0.01, 0), step_ms=90)
+            self.contact(False, False, (-0.05, 0))
+            self.pose(True, True)
+        self.assertEqual(self.trial.log.events, [
+            ("mouse_press", "left"), ("mouse_release", "left"),
+            ("mouse_press", "right"), ("mouse_release", "right")])
+
     def test_scroll_opposes_vertical_hand_motion_and_ignores_horizontal(self):
         self.contact(True, True)
         self.contact(True, True, (0, 0.2))
@@ -81,7 +97,7 @@ class MouseGestures(unittest.TestCase):
         self.pose(True, True)
         self.pose(True, True)
         self.contact(True, False)
-        self.contact(True, False, (0.05, 0), step_ms=65)
+        self.contact(True, False, (0.05, 0), step_ms=150)
         self.contact(True, True)
         self.contact(True, True, (0, -0.05))
         self.assertEqual(self.trial.log.events, [
@@ -104,7 +120,7 @@ class MouseGestures(unittest.TestCase):
         self.pose(True, True)
         self.contact(True, False, (0.1, 0))
         self.contact(True, False, (0.003, 0))
-        self.contact(True, False, (0.047, -0.05))
+        self.contact(True, False, (0.05, -0.05), step_ms=120)
         self.contact(True, False, (0.05, 0))
         self.contact(False, False, (0.1, 0))
         self.contact(False, False)
@@ -221,7 +237,22 @@ class MouseGestures(unittest.TestCase):
         self.point(0.5, 0.51)
         self.assertEqual(self.trial.log.events, [("mouse_move", 0, 11)])
 
+    def test_fine_speed_scales_slow_motion_only(self):
+        for speed, expected in [(0.4, 8), (1, 19)]:
+            with self.subTest(speed=speed):
+                pause_mouse(self.trial.io)
+                self.trial.log.events.clear()
+                self.trial.handler = partial(self.trial.handler, stabilization=0, fine_speed=speed)
+                self.point(0.5, 0.5)
+                self.point(0.5, 0.5)
+                for i in range(1, 11):
+                    self.point(0.5 + i * 0.001, 0.5)
+                self.assertEqual(sum(e[1] for e in self.trial.log.events), expected)
+                self.point(0.56, 0.5)
+                self.assertEqual(self.trial.log.events[-1], ("mouse_move", 96, 0))
+
     def test_micro_motion_accumulates_but_oscillation_cancels(self):
+        self.trial.handler = partial(self.trial.handler, fine_speed=1)
         self.point(0.5, 0.5)
         self.point(0.5, 0.5)
         for _ in range(10):
@@ -237,7 +268,7 @@ class MouseGestures(unittest.TestCase):
             with self.subTest(strength=strength):
                 pause_mouse(self.trial.io)
                 self.trial.log.events.clear()
-                self.trial.handler = partial(self.trial.handler, stabilization=strength)
+                self.trial.handler = partial(self.trial.handler, stabilization=strength, fine_speed=1)
                 self.point(0.5, 0.5)
                 self.point(0.5, 0.5)
                 self.point(0.502, 0.5)

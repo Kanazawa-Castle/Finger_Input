@@ -26,14 +26,14 @@ class SettingsTests(unittest.TestCase):
         s.offset = 640
         s.mouse(cv2.EVENT_LBUTTONDOWN, 910, 20, 0, None)
         self.assertTrue(s.editing)
-        s.mouse(cv2.EVENT_LBUTTONDOWN, 672, 244, 0, None)
+        s.mouse(cv2.EVENT_LBUTTONDOWN, 672, 289, 0, None)
         self.assertEqual(s.draft, 0.1)
-        s.mouse(cv2.EVENT_MOUSEMOVE, 980, 244, cv2.EVENT_FLAG_LBUTTON, None)
-        s.mouse(cv2.EVENT_LBUTTONUP, 980, 244, 0, None)
+        s.mouse(cv2.EVENT_MOUSEMOVE, 980, 289, cv2.EVENT_FLAG_LBUTTON, None)
+        s.mouse(cv2.EVENT_LBUTTONUP, 980, 289, 0, None)
         self.assertEqual(s.draft, 10)
         s.key(ord("r"))
         s.key(ord("+"))
-        s.mouse(cv2.EVENT_LBUTTONDOWN, 900, 410, 0, None)
+        s.mouse(cv2.EVENT_LBUTTONDOWN, 900, 455, 0, None)
         self.assertFalse(s.editing)
         self.assertEqual(MouseSettings(path=self.path).speed, 1.1)
         self.assertEqual(MouseSettings(3, self.path).speed, 3)
@@ -56,6 +56,7 @@ class SettingsTests(unittest.TestCase):
         s.key(9)
         s.key(9)
         s.key(9)
+        s.key(9)
         self.assertEqual(s.draft, 1.7)
         s.key(13)
         restored = MouseSettings(path=self.path)
@@ -66,6 +67,25 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(restored.draft, 1.0)
         restored.key(27)
         self.assertEqual(restored.scroll_speed, 1.1)
+
+    def test_fine_speed_upgrade_save_and_reset(self):
+        import cv2
+        from examples.mouse_settings import MouseSettings
+
+        self.path.write_text("1.7\n2.3\n0.6\n0.3")
+        s = MouseSettings(path=self.path)
+        s.open()
+        s.mouse(cv2.EVENT_LBUTTONDOWN, 180, 210, 0, None)
+        self.assertEqual(s.draft, 0.4)
+        s.key(ord("-"))
+        s.save()
+        restored = MouseSettings(path=self.path)
+        self.assertEqual(restored.fine_speed, 0.3)
+        restored.open()
+        self.assertEqual(restored.drafts, [1.7, 2.3, 0.6, 0.3, 0.3])
+        restored.mouse(cv2.EVENT_LBUTTONDOWN, 180, 210, 0, None)
+        restored.key(ord("r"))
+        self.assertEqual(restored.draft, 0.4)
 
     def test_motion_settings_save_reset_and_cancel(self):
         import cv2
@@ -79,7 +99,7 @@ class SettingsTests(unittest.TestCase):
         s.key(ord("+"))
         s.mouse(cv2.EVENT_LBUTTONDOWN, 250, 165, 0, None)
         self.assertEqual(s.draft, 0.4)
-        s.mouse(cv2.EVENT_LBUTTONDOWN, 32, 250, 0, None)
+        s.mouse(cv2.EVENT_LBUTTONDOWN, 32, 295, 0, None)
         s.save()
         restored = MouseSettings(path=self.path)
         self.assertEqual((restored.speed, restored.scroll_speed), (1.7, 2.3))
@@ -154,7 +174,7 @@ class SettingsTests(unittest.TestCase):
         pinch = HandState("right", finger_contacts=FingerContacts(True, False),
                           movement_delta=(0.05, 0))
         hold = HandState("right", finger_contacts=pinch.finger_contacts)
-        events = self.run_preview([peace, peace, hold, hold] + [pinch] * 4,
-                                  [-1, -1, -1, -1, ord("s"), 27, -1, ord("q")])
+        events = self.run_preview([peace, peace] + [hold] * 5 + [pinch] * 4,
+                                  [-1] * 7 + [ord("s"), 27, -1, ord("q")])
         self.assertEqual(events, [("mouse_press", "left"), ("mouse_move", 144, 0),
                                   ("mouse_release", "left")])

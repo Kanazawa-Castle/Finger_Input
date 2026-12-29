@@ -53,6 +53,22 @@ class CursorTests(unittest.TestCase):
         self.cursor.tick()
         self.assertEqual(self.log.events, [("mouse_move", 10, 0)])
 
+    def test_approach_cancels_remaining_interpolation(self):
+        from core.hand_state import FingerState
+        from mouse.handler import handle_mouse
+
+        self.cursor.move(60, 0, 100)
+        self.now = 1 / 60
+        self.cursor.tick()
+        near = HandState("right", FingerState(None, True, True, False, False),
+                         contact_distances={"thumb_index": 0.5})
+        frame = self.frames.next(right=near)
+        self.assertTrue(self.io.update(frame))
+        self.assertEqual(handle_mouse(frame, self.io, cursor=self.cursor), "LOCK")
+        self.now = 0.1
+        self.cursor.tick()
+        self.assertEqual(self.log.events, [("mouse_move", 10, 0)])
+
     def test_drop_completes_pending_motion_before_release(self):
         from core.hand_state import FingerContacts, FingerState
         from mouse.handler import handle_mouse
@@ -61,7 +77,8 @@ class CursorTests(unittest.TestCase):
         pinch = HandState("right", finger_contacts=FingerContacts(True, False),
                           movement_delta=(0.05, 0))
         release = HandState("right", finger_contacts=FingerContacts(False, False))
-        for hand in (peace, pinch, HandState("right", finger_contacts=pinch.finger_contacts), pinch, release):
+        hold = HandState("right", finger_contacts=pinch.finger_contacts)
+        for hand in (peace, pinch, hold, hold, pinch, release):
             frame = self.frames.next(right=hand, step_ms=50)
             self.assertTrue(self.io.update(frame))
             handle_mouse(frame, self.io, cursor=self.cursor, acceleration=0)

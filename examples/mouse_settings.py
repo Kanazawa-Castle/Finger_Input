@@ -8,25 +8,25 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from mouse.cursor import Cursor
-from mouse.handler import (DEFAULT_ACCELERATION, DEFAULT_STABILIZATION,
+from mouse.handler import (DEFAULT_ACCELERATION, DEFAULT_FINE_SPEED, DEFAULT_STABILIZATION,
                            display_frame, handle_mouse, pause_mouse)
 
 PREFERENCE = Path(__file__).resolve().parents[1] / ".mouse-sensitivity"
-DEFAULTS = (1.0, 1.0, DEFAULT_ACCELERATION, DEFAULT_STABILIZATION)
-RANGES = ((0.1, 10.0), (0.1, 10.0), (0.0, 1.0), (0.0, 1.0))
-TRACK = (32, 235, 332, 265)
+DEFAULTS = (1.0, 1.0, DEFAULT_ACCELERATION, DEFAULT_STABILIZATION, DEFAULT_FINE_SPEED)
+RANGES = ((0.1, 10.0), (0.1, 10.0), (0.0, 1.0), (0.0, 1.0), (0.1, 1.0))
+TRACK = (32, 280, 332, 310)
 OPEN = (202, 5, 352, 39)
 TABS = ((20, 102, 178, 141), (186, 102, 344, 141),
-        (20, 147, 178, 186), (186, 147, 344, 186))
-MINUS = (24, 195, 76, 232)
-PLUS = (288, 195, 340, 232)
-RESET = (93, 302, 271, 340)
-CANCEL = (22, 386, 158, 432)
-SAVE = (170, 386, 342, 432)
+        (20, 147, 178, 186), (186, 147, 344, 186), (20, 192, 344, 231))
+MINUS = (24, 240, 76, 277)
+PLUS = (288, 240, 340, 277)
+RESET = (93, 347, 271, 385)
+CANCEL = (22, 431, 158, 477)
+SAVE = (170, 431, 342, 477)
 
 
 def read_speeds(path):
-    # Previous versions stored one or two sensitivity values.
+    # Older files can omit newer settings.
     speeds = list(DEFAULTS)
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
@@ -50,7 +50,7 @@ def inside(box, x, y):
 class MouseSettings:
     def __init__(self, speed=None, path=PREFERENCE):
         self.path = path
-        self.speed, self.scroll_speed, self.acceleration, self.stabilization = read_speeds(path)
+        self.speed, self.scroll_speed, self.acceleration, self.stabilization, self.fine_speed = read_speeds(path)
         if speed is not None:
             self.speed = speed
         self.tab = 0
@@ -82,7 +82,8 @@ class MouseSettings:
     def handle(self, frame, io):
         status = handle_mouse(frame, io, sensitivity=self.speed,
                               scroll_sensitivity=self.scroll_speed, cursor=self.cursor,
-                              acceleration=self.acceleration, stabilization=self.stabilization)
+                              acceleration=self.acceleration, stabilization=self.stabilization,
+                              fine_speed=self.fine_speed)
         if self.cursor and status not in ("MOVE", "DRAG"):
             self.cursor.cancel()
         return status
@@ -90,7 +91,7 @@ class MouseSettings:
     def open(self):
         self.pause()
         self.tab = 0
-        self.drafts = [self.speed, self.scroll_speed, self.acceleration, self.stabilization]
+        self.drafts = [self.speed, self.scroll_speed, self.acceleration, self.stabilization, self.fine_speed]
         self.editing = True
         self.dragging = self.error = False
 
@@ -100,7 +101,7 @@ class MouseSettings:
         except OSError:
             self.error = True
             return
-        self.speed, self.scroll_speed, self.acceleration, self.stabilization = self.drafts
+        self.speed, self.scroll_speed, self.acceleration, self.stabilization, self.fine_speed = self.drafts
         self.editing = False
 
     @property
@@ -170,7 +171,7 @@ class MouseSettings:
 
 @lru_cache(maxsize=4)
 def _panel(editing, value, tab, error, font, small, jp):
-    image = Image.new("RGB", (364, 450 if editing else 62), "#151a20")
+    image = Image.new("RGB", (364, 495 if editing else 62), "#151a20")
     draw = ImageDraw.Draw(image)
     mint, white, muted = "#72e3c2", "#f4f7fb", "#afbfce"
 
@@ -188,24 +189,24 @@ def _panel(editing, value, tab, error, font, small, jp):
     else:
         label(182, 34, "マウス設定" if jp else "Mouse settings", font)
         label(182, 68, "ジェスチャー操作を一時停止中" if jp else "Gestures paused", small, mint)
-        draw.rounded_rectangle((12, 98, 351, 354), radius=16, fill="#1d2833")
-        names = (("カーソル感度", "スクロール感度", "マウス加速", "手ブレ補正") if jp else
-                 ("Cursor speed", "Scroll speed", "Acceleration", "Stabilization"))
+        draw.rounded_rectangle((12, 98, 351, 399), radius=16, fill="#1d2833")
+        names = (("カーソル感度", "スクロール感度", "マウス加速", "手ブレ補正", "低速時の感度") if jp else
+                 ("Cursor speed", "Scroll speed", "Acceleration", "Stabilization", "Fine speed"))
         for i, box in enumerate(TABS):
             button(box, names[i], tab == i)
         button(MINUS, "-")
         button(PLUS, "+")
         low, high = RANGES[tab]
-        label(182, 214, f"{value:g}x" if tab < 2 else f"{value:.0%}", font, mint)
+        label(182, 259, f"{value:g}x" if tab < 2 else f"{value:.0%}", font, mint)
         x = round(32 + 300 * (value - low) / (high - low))
-        draw.line((32, 250, 332, 250), fill="#475866", width=6)
-        draw.line((32, 250, x, 250), fill=mint, width=6)
-        draw.ellipse((x-9, 241, x+9, 259), fill=mint)
-        label(62, 277, "0.1x" if tab < 2 else "OFF", small, muted)
-        label(302, 277, "10x" if tab < 2 else "100%", small, muted)
+        draw.line((32, 295, 332, 295), fill="#475866", width=6)
+        draw.line((32, 295, x, 295), fill=mint, width=6)
+        draw.ellipse((x-9, 286, x+9, 304), fill=mint)
+        label(62, 322, "0.1x" if tab < 2 else ("10%" if low else "OFF"), small, muted)
+        label(302, 322, "10x" if tab < 2 else "100%", small, muted)
         button(RESET, "標準に戻す [R]" if jp else "Reset [R]")
         if error:
-            label(182, 370, "保存できませんでした" if jp else "Save failed", small, "#ff9797")
+            label(182, 415, "保存できませんでした" if jp else "Save failed", small, "#ff9797")
         button(CANCEL, "キャンセル [Esc]" if jp else "Cancel [Esc]")
         button(SAVE, "保存 [Enter]" if jp else "Save [Enter]", True)
     return cv2.cvtColor(np.asarray(image), cv2.COLOR_RGB2BGR)
