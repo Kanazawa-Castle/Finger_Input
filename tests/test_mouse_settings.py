@@ -121,6 +121,33 @@ class SettingsTests(unittest.TestCase):
         # Three frames after saving: enter scroll mode, then two moves.
         self.assertEqual(events, [("mouse_scroll", 0, -2)] * 2)
 
+    def test_mouse_guide_highlights_actions_and_preserves_preview(self):
+        import numpy as np
+        from examples.mouse_display import HEIGHT, WIDTH, add_footer, reference
+
+        canvas = np.full((540, 904, 3), 17, dtype=np.uint8)
+        idle = reference("WAIT")
+        for row, action in enumerate(("MOVE", "LEFT CLICK", "RIGHT CLICK", "DRAG", "SCROLL")):
+            with self.subTest(action=action):
+                view = add_footer(canvas, ("Recorder", "Test", "Mic", "Far"), action, None)
+                self.assertEqual(view.shape, (540 + HEIGHT, 904, 3))
+                self.assertTrue(np.array_equal(view[:540], canvas))
+                guide = view[540:, -WIDTH:]
+                changed = np.flatnonzero(np.any(guide != idle, axis=(1, 2)))
+                self.assertGreater(len(changed), 0)
+                self.assertTrue(np.all(abs(changed - (40 + 26 * row)) <= 12))
+
+    def test_mouse_guide_distinguishes_pending_clicks_and_drop(self):
+        from examples.mouse_display import selected_action
+
+        for left, expected in [(True, "LEFT CLICK"), (False, "RIGHT CLICK")]:
+            hand = HandState("right", finger_contacts=FingerContacts(left, not left))
+            self.assertEqual(selected_action("HOLD", hand), expected)
+        self.assertEqual(selected_action("DROP", None), "DRAG")
+        self.settings.status = "MOVE"
+        self.settings.open()
+        self.assertEqual(self.settings.status, "WAIT")
+
     def test_invalid_preference_and_write_error(self):
         from examples.mouse_settings import MouseSettings
 
