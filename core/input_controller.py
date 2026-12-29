@@ -20,7 +20,7 @@ def _guard(mode):
         @wraps(method)
         def run(self, *args, **kwargs):
             with self._lock:
-                if self.state.mode != mode or not self._hands or not self.state.running:
+                if self.state.mode not in (mode, "combined") or not self._hands or not self.state.running:
                     return False
                 try:
                     method(self, *args, **kwargs)
@@ -67,7 +67,7 @@ class InputController:
 
     def set_mode(self, mode: Mode) -> bool:
         with self._lock:
-            if mode not in ("standby", "keyboard", "mouse"):
+            if mode not in ("standby", "keyboard", "mouse", "combined"):
                 raise ValueError(mode)
             if not self.state.running:
                 return False
