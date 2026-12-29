@@ -9,13 +9,23 @@ from examples import camera_preview as preview
 
 
 class PreviewPipelineTests(unittest.TestCase):
-    def test_operation_commands_only_open_a_window_on_request(self):
+    def test_recorded_trials_show_preview_by_default(self):
         for mode in ("mouse", "keyboard"):
-            for args in ([], ["--preview"]):
+            for args, expected in (([], True), (["--preview"], True), (["--no-preview"], False)):
                 with (self.subTest(mode=mode, args=args), patch("sys.argv", [mode, *args]),
                       patch.object(preview, "run") as run):
                     preview.main(mode)
-                    self.assertEqual(run.call_args.kwargs["preview"], bool(args))
+                    self.assertIs(run.call_args.kwargs["preview"], expected)
+
+    def test_live_mouse_only_shows_preview_on_request(self):
+        for args, expected in (([], False), (["--preview"], True), (["--no-preview"], False)):
+            trial = preview.CameraTrial("mouse")
+            with (self.subTest(args=args), patch("sys.argv", ["mouse", "--live", *args]),
+                  patch("core.windows.windows_input", return_value=trial.io),
+                  patch.object(preview, "run") as run):
+                preview.main("mouse")
+                self.assertIs(run.call_args.kwargs["preview"], expected)
+                self.assertIs(run.call_args.kwargs["live_mouse"], trial.io)
 
     def test_headless_follow_dispatches_all_frames_without_ui_or_worker(self):
         stream = Mock(dropped=0)

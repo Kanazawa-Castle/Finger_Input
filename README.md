@@ -17,22 +17,22 @@ Finger_Inputは、PC内蔵カメラで手や指の動きを認識し、物理キ
 - 使用機器: PC内蔵カメラ
 - カメラ認識: MediaPipe Hand Landmarker、OpenCV
 
-## 描画なしで起動する
+## テストと実操作の画面表示
 
-`examples.mouse_camera` と `examples.keyboard_camera` は標準でカメラ映像や骨格を描画しません。カメラ取得は別スレッドで行い、認識後はそのまま入力判定に進みます。初回の手の登録は不要です。
+`examples.mouse_camera` と `examples.keyboard_camera` のテストでは、カメラ映像・骨格・判定結果を表示します。実際の入力は送りません。Q または Esc で終了できます。描画を省いて速度を測るときは `--no-preview` を付け、端末の Ctrl+C または `--frames` で終了します。
 
 ```powershell
 .\.venv\Scripts\python.exe -m examples.mouse_camera --live
 ```
 
-`--live` は実際にマウスを動かし、クリックします。**F12** で緊急停止できます。`--live` を付けない場合は記録のみで、端末の **Ctrl+C** または `--frames` で終了します。カメラ映像や設定画面が必要なときは `--preview` を付けてください。表示専用の `examples.camera_preview` は従来どおり画面を開きます。
+`--live` は実際にマウスを動かし、クリックします。**F12** で緊急停止できます。実操作時は標準で描画を省きます。映像や設定画面も使う場合は `--live --preview` を指定してください。表示専用の `examples.camera_preview` は従来どおり画面を開きます。
 
 ## 離れた場所から操作する
 
 発表中など、手が小さく映るときは `--far` を付けると、縮小前のカメラ画像から正方形を切り出して認識します。まず記録モードで手首から指先まで画面内に収まる位置を確認してください。実際のカーソルは動きません。
 
 ```powershell
-.\.venv\Scripts\python.exe -m examples.mouse_camera --far --preview
+.\.venv\Scripts\python.exe -m examples.mouse_camera --far
 ```
 
 ピースのまま手を動かしてカーソルを移動します。既存のクリックやドラッグも有効になる実操作モードは次のコマンドです。F12で緊急停止できます。
@@ -50,7 +50,7 @@ Finger_Inputは、PC内蔵カメラで手や指の動きを認識し、物理キ
 発表中に手が固定枠から外れる場合は、次の記録モードで追尾を試せます。
 
 ```powershell
-.\.venv\Scripts\python.exe -m examples.mouse_camera --far 2 --follow --preview
+.\.venv\Scripts\python.exe -m examples.mouse_camera --far 2 --follow
 ```
 
 最初に黄色い枠に手を入れてください。検出後は枠が手に追従します。見失うと約0.4秒後に開始位置へ戻ります。離れた位置から始める場合は `--center 0.5 0.7` などで開始位置を調整できます。追尾時の移動量は画面全体を基準にするため、固定枠よりカーソルがゆっくり動きます。実操作は `--live` を追加します。クリックも有効になるため、発表前に記録モードで確認してください。
@@ -109,8 +109,8 @@ py -3.13 -m venv .venv
 
 |担当|PowerShell での起動コマンド|画面下部の読み方|
 |---|---|---|
-|B| `.\.venv\Scripts\python.exe -m examples.keyboard_camera --preview` |L と R は本人の左右。親指から小指の順に、1 は伸び、0 は曲げ、? は不明|
-|C| `.\.venv\Scripts\python.exe -m examples.mouse_camera --preview` |左右の掌の変位 dx,dy。右・下が正。単位は画像の幅と高さに対する比率。n/a は比較不能|
+|B| `.\.venv\Scripts\python.exe -m examples.keyboard_camera` |L と R は本人の左右。親指から小指の順に、1 は伸び、0 は曲げ、? は不明|
+|C| `.\.venv\Scripts\python.exe -m examples.mouse_camera` |左右の掌の変位 dx,dy。右・下が正。単位は画像の幅と高さに対する比率。n/a は比較不能|
 
 手を映して READY になったらプレビュー上で **T** を押してください。B は a の押下・解放、C は (10, -10) の移動を記録し、画面に最後の操作、端末に直近の操作が出ます。WAIT 中はテスト操作を受け付けません。T は動作確認専用です。C では下記のジェスチャー操作も記録します。表の両コマンドとも `Recorder` だけを使います。
 
@@ -122,7 +122,7 @@ py -3.13 -m venv .venv
 静止中も最後の記録が残ります。
 
 ```powershell
-.\.venv\Scripts\python.exe -m examples.mouse_camera --handler mouse.handler:handle_mouse --preview
+.\.venv\Scripts\python.exe -m examples.mouse_camera --handler mouse.handler:handle_mouse
 ```
 
 | 右手の形 | 操作 |
@@ -164,7 +164,7 @@ F12 で緊急停止できます。プレビュー表示時は Q または Esc �
 
 ### マウス設定
 
-`--preview` を付けて起動し、プレビュー右上の **設定** をクリックするか **S** を押すと、ジェスチャー操作を一時停止して設定画面を開きます。
+プレビュー右上の **設定** をクリックするか **S** を押すと、ジェスチャー操作を一時停止して設定画面を開きます。
 通常の記録モードと `--live` で共通です。独自のハンドラーを指定した場合は表示されません。
 
 項目をクリックするか Tab キーで切り替え、スライダーまたは ＋／− で調整します。

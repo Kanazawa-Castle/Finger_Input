@@ -495,8 +495,8 @@ def main(mode=None):
                         help="Center of --far crop in mirrored preview coordinates (0 to 1)")
     parser.add_argument("--follow", action="store_true", help="Follow the hand inside --far mode")
     if mode:
-        parser.add_argument("--preview", action="store_true",
-                            help="Show the camera and enable window controls (off by default)")
+        parser.add_argument("--preview", action=argparse.BooleanOptionalAction,
+                            help="Show camera and controls (on for tests, off for live input)")
         options = parser.add_mutually_exclusive_group()
         options.add_argument("--handler", help="Trusted local module:function accepting (frame, io)")
         if mode == "mouse":
@@ -526,13 +526,14 @@ def main(mode=None):
         if mode is None:
             run(args.camera, args.frames, **capture)
             return
-        capture["preview"] = args.preview
+        live = mode == "mouse" and args.live
+        capture["preview"] = not live if args.preview is None else args.preview
         settings = None
         if mode == "mouse" and args.handler in (None, "mouse.handler:handle_mouse"):
             from .mouse_settings import MouseSettings
 
             settings = MouseSettings(args.sensitivity)
-        if mode == "mouse" and args.live:
+        if live:
             from core.windows import windows_input
 
             with windows_input() as io:
