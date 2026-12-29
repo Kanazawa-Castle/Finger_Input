@@ -17,7 +17,7 @@ class MicrophoneTests(unittest.TestCase):
               patch.object(preview, "_preview") as loop):
             preview.run(0, 1)
             mic.assert_not_called()
-            self.assertIsNone(loop.call_args.args[-1])
+            self.assertIsNone(loop.call_args.args[7])
 
     def test_synthetic_level_expiry_and_cleanup(self):
         sd = MagicMock()

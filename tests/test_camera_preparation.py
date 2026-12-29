@@ -8,6 +8,27 @@ from examples import camera_preview
 
 
 class CameraPreparationTests(unittest.TestCase):
+    def test_far_uses_full_resolution_before_mirroring(self):
+        source = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        source[270, 1229] = (7, 8, 9)
+        crop = camera_preview._far_crop(source, 2, .5, .5)
+        self.assertEqual(crop.shape, (540, 540, 3))
+        self.assertTrue(np.shares_memory(source, crop))
+        self.assertEqual(camera_preview._prepare_image(crop)[0, 0].tolist(), [7, 8, 9])
+
+    def test_far_center_uses_mirrored_coordinates_and_clamps_to_edges(self):
+        source = np.arange(120).reshape(10, 12)
+        for x, y, expected in [(0, 0, source[:5, -5:]), (1, 1, source[-5:, :5]),
+                               (.75, .25, source[:5, :5])]:
+            self.assertTrue(np.array_equal(camera_preview._far_crop(source, 2, x, y), expected))
+
+    def test_far_is_opt_in_and_accepts_a_lower_center(self):
+        for args, expected in [([], None), (["--far"], (2, .5, .5)),
+                               (["--far", "3", "--center", ".5", ".7"], (3, .5, .7))]:
+            with patch("sys.argv", ["preview", *args]), patch.object(camera_preview, "run") as run:
+                camera_preview.main()
+                self.assertEqual(run.call_args.kwargs["far"], expected)
+
     def test_dark_frame_gain_is_capped_and_saturates_without_wrapping(self):
         for value, expected in [(0, 0), (10, 40), (35, 90), (89, 90), (90, 90), (151, 151)]:
             with self.subTest(value=value):
