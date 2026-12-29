@@ -105,20 +105,59 @@ def finger_contacts(world, previous=None):
     return _classify(contact_distances(world), previous)
 
 
-def _guard_single_contact(contacts, previous, fingers, points, image_size):
-    """Mark ambiguous onsets unknown, without buffering motion or releases."""
+def _implausible_tip(world, tip, palm_length):
+    """A misplaced tip can make the last segment longer than the rest of its finger."""
+    last = dist(world[tip - 1], world[tip])
+    if not last > 0.6 * palm_length > 1e-6:
+        return False
+    proximal = (dist(world[tip - 3], world[tip - 2])
+                + dist(world[tip - 2], world[tip - 1]))
+    return last > proximal > 1e-6
+
+
+def _visible_gap(points, image_size, tip):
+    palm = _pixel_gap(points, image_size, 0, 9)
+    return palm >= 40 and _pixel_gap(points, image_size, 4, tip) >= 0.23 * palm
+
+
+def _guard_single_contact(contacts, previous, fingers, points, image_size, world,
+                          distances, recent_hand):
+    """Cross-check single contacts without buffering movement."""
     index, middle = contacts.thumb_index, contacts.thumb_middle
     if (index is True) == (middle is True):
         return contacts
+    pair, other = ("thumb_index", "thumb_middle") if index else ("thumb_middle", "thumb_index")
+    tip = CONTACT_TIPS[pair]
     if previous and (previous.thumb_index or previous.thumb_middle):
+        # A small but sustained opening can stay inside the hysteresis band.
+        # Require two fresh samples and a visible gap. Preserve scroll transitions.
+        if (recent_hand and recent_hand.contact_distances
+                and getattr(previous, pair) and getattr(previous, other) is False
+                and distances.get(other, 0) >= CONTACT_OFF
+                and distances.get(pair, 0) >= 0.365
+                and recent_hand.contact_distances.get(pair, 0) >= 0.365
+                and _visible_gap(points, image_size, tip)
+                and _visible_gap(recent_hand.landmarks, image_size, tip)):
+            return replace(contacts, **{pair: False})
         return contacts
 
     # In a fist the thumb may rest across several folded fingers.
     pose = (fingers.index, fingers.middle, fingers.ring, fingers.pinky)
     gripping = True not in pose and pose.count(False) >= 3
-    palm = _pixel_gap(points, image_size, 0, 9)
-    if gripping or (palm >= 40 and
-                    _pixel_gap(points, image_size, 4, 8 if index else 12) > 0.45 * palm):
+    palm_px = _pixel_gap(points, image_size, 0, 9)
+    palm_length = dist(world[0], world[9])
+    gap = _pixel_gap(points, image_size, 4, tip)
+    # Depth errors can make the farther projected finger win. A cluster
+    # of curled fingers can also look like an isolated pinch.
+    conflict = False
+    if palm_px >= 40 and distances.get(other, float("inf")) <= 0.60:
+        alternate = _pixel_gap(points, image_size, 4, CONTACT_TIPS[other])
+        clustered = (alternate <= 0.30 * palm_px
+                     and (alternate <= gap + 0.06 * palm_px or True not in pose[:2]))
+        conflict = alternate + 0.08 * palm_px < gap or clustered
+    if (gripping or conflict or (palm_px >= 40 and gap > 0.45 * palm_px)
+            or _implausible_tip(world, tip, palm_length)
+            or _implausible_tip(world, 4, palm_length)):
         if index:
             return replace(contacts, thumb_index=None)
         return replace(contacts, thumb_middle=None)
@@ -313,6 +352,7 @@ def _smooth_palm(previous, measured, elapsed_ms, motion=None):
 class HandTracker:
     def __init__(self):
         self.previous = HandFrame(-1, -1)
+        self._index_since = {}
 
     def convert(self, result, timestamp_ms: int, *, mirrored: bool = False,
                 image_size: tuple[int, int] | None = None) -> HandFrame:
@@ -335,6 +375,7 @@ class HandTracker:
                 best[side] = score, i, _xyz(points)
 
         hands = {}
+        index_since = {}
         for side, (_, i, points) in best.items():
             world = result.hand_world_landmarks
             coords = _xyz(world[i]) if i < len(world) else ()
@@ -354,15 +395,33 @@ class HandTracker:
             if image_size is not None:
                 _refine_pinch(distances, points, image_size)
             previous_contacts = None if reset else old.finger_contacts
+            since = self._index_since.get(side, timestamp_ms) if elapsed <= 50 else timestamp_ms
+            # A bridged sample is not evidence for hysteresis on the next frame.
+            if (previous_contacts and previous_contacts.thumb_index and old.contact_distances
+                    and old.contact_distances.get("thumb_index", 0) >= CONTACT_OFF):
+                previous_contacts = replace(previous_contacts, thumb_index=False)
             contacts = _classify(distances, previous_contacts)
             if image_size is not None and (contacts.thumb_index or contacts.thumb_middle):
                 contacts = _guard_single_contact(contacts, previous_contacts, fingers,
-                                                 points, image_size)
+                                                 points, image_size, coords, distances,
+                                                 old if recent is not None else None)
+            if image_size is not None and contacts.thumb_middle is False:
+                if contacts.thumb_index is True:
+                    index_since[side] = since
+                elif (contacts.thumb_index is False and prev.timestamp_ms - since >= 100
+                      and distances["thumb_index"] <= 0.60 and distances["thumb_middle"] >= CONTACT_OFF
+                      and old.contact_distances["thumb_index"] <= CONTACT_ON):
+                    # One uncertain depth spike during a sustained pinch. A
+                    # visible opening still releases on the current frame.
+                    length = _pixel_gap(points, image_size, 0, 9)
+                    if length >= 40 and _pixel_gap(points, image_size, 4, 8) < 0.23 * length:
+                        contacts = replace(contacts, thumb_index=True)
             delta = None if reset else (palm[0] - old.palm_position[0],
                                         palm[1] - old.palm_position[1])
             hands[side] = HandState(side, fingers=fingers, landmarks=points,
                                     finger_angles=angles, palm_position=palm,
                                     movement_delta=delta, tracking_reset=reset,
                                     finger_contacts=contacts, contact_distances=distances or None)
+        self._index_since = index_since
         self.previous = HandFrame(prev.frame_id + 1, timestamp_ms, **hands)
         return self.previous

@@ -138,6 +138,36 @@ class Contacts(unittest.TestCase):
         both = sample(231, grip, .2, .2)
         self.assertTrue(both.thumb_index and both.thumb_middle)
 
+    def test_isolated_tip_jump_cannot_start_a_single_contact(self):
+        for tip, pair in ((4, "thumb_index"), (8, "thumb_index"), (12, "thumb_middle")):
+            with self.subTest(tip=tip):
+                sample = detection(("Right", 1))
+                world = sample.hand_world_landmarks[0]
+                world[0].x, world[0].y = 0, -1
+                world[9].x = 0
+                world[8 if tip == 4 else tip].x = .1
+                world[tip].x = -.15
+                world[tip - 3].x = 0
+                world[tip - 2].x = .1
+                world[tip - 1].x = .2
+                tracker = HandTracker()
+
+                def read(t):
+                    return tracker.convert(sample, t, image_size=(640, 480)).right.finger_contacts
+
+                # Only the tip moves to the contact point, far from the preceding joints.
+                world[tip - 2].y, world[tip - 1].y = .35, .75
+                self.assertIsNone(getattr(read(33), pair))
+                world[tip - 2].y, world[tip - 1].y = 0, 0
+                self.assertTrue(getattr(read(66), pair))
+                world[tip - 2].y, world[tip - 1].y = .35, .75
+                self.assertTrue(getattr(read(99), pair))  # ongoing drag
+                world[8].x, world[12].x = 1, 1
+                self.assertFalse(getattr(read(132), pair))
+                world[8].x, world[12].x = .1, .1
+                both = read(165)
+                self.assertTrue(both.thumb_index and both.thumb_middle)
+
     def test_conflicting_image_gap_does_not_start_contact(self):
         result = detection(("Right", .2))
         pixels = [SimpleNamespace(x=.5, y=.5, z=0) for _ in range(21)]
@@ -151,6 +181,96 @@ class Contacts(unittest.TestCase):
         pixels[8].x = .52
         hand = tracker.convert(result, 66, image_size=(800, 400)).right
         self.assertTrue(hand.finger_contacts.thumb_index)
+
+    @staticmethod
+    def pinch_frame(tip, distance, gap, other_distance=1, other_gap=.8):
+        result = detection(("Right", 1))
+        other = 12 if tip == 8 else 8
+        world = result.hand_world_landmarks[0]
+        world[tip].x, world[other].x = distance, other_distance
+        pixels = [SimpleNamespace(x=.5, y=.5, z=0) for _ in range(21)]
+        pixels[0].y = .75
+        pixels[tip].x, pixels[other].x = .5 + gap / 8, .5 + other_gap / 8
+        result.hand_landmarks = [pixels]
+        return result
+
+    def test_competing_fingertips_do_not_start_wrong_button(self):
+        for tip, pair, other in ((8, "thumb_index", "thumb_middle"),
+                                 (12, "thumb_middle", "thumb_index")):
+            tracker = HandTracker()
+            for i, sample in enumerate([self.pinch_frame(tip, 1, .8)] +
+                                       [self.pinch_frame(tip, .25, .32, .39, .10)] * 19):
+                hand = tracker.convert(sample, i * 33, image_size=(800, 400)).right
+                if i:
+                    self.assertIsNone(getattr(hand.finger_contacts, pair))
+                    self.assertFalse(getattr(hand.finger_contacts, other))
+            clear = self.pinch_frame(tip, .8, .8, .23, .1)
+            hand = tracker.convert(clear, 660, image_size=(800, 400)).right
+            self.assertTrue(getattr(hand.finger_contacts, other))
+            self.assertFalse(getattr(hand.finger_contacts, pair))
+
+    def test_clustered_tips_block_onset_but_not_drag_or_scroll(self):
+        tracker = HandTracker()
+        pose = FingerState(index=None, middle=False, ring=False, pinky=True)
+
+        def sample(t, other_distance, other_gap):
+            result = self.pinch_frame(8, .17, .08, other_distance, other_gap)
+            with patch("core.recognition.finger_shape", return_value=(pose, None)):
+                return tracker.convert(result, t, image_size=(800, 400)).right.finger_contacts
+
+        self.assertIsNone(sample(0, .58, .18).thumb_index)
+        self.assertTrue(sample(33, .8, .7).thumb_index)
+        self.assertTrue(sample(66, .58, .18).thumb_index)
+        both = sample(99, .2, .18)
+        self.assertTrue(both.thumb_index and both.thumb_middle)
+
+    def test_visible_opening_releases_single_contact_only_after_confirmation(self):
+        for tip, pair in ((8, "thumb_index"), (12, "thumb_middle")):
+            tracker = HandTracker()
+
+            def sample(t, distance, gap):
+                frame = tracker.convert(self.pinch_frame(tip, distance, gap), t,
+                                        image_size=(800, 400))
+                return getattr(frame.right.finger_contacts, pair)
+
+            self.assertTrue(sample(0, .2, .12))
+            self.assertTrue(sample(33, .38, .26))
+            self.assertTrue(sample(66, .2, .12))
+            self.assertTrue(sample(99, .38, .12))
+            self.assertTrue(sample(132, .38, .12))
+            self.assertTrue(sample(250, .38, .26))
+            self.assertFalse(sample(283, .38, .26))
+            self.assertFalse(sample(316, .37, .25))
+            self.assertTrue(sample(349, .2, .12))
+            self.assertFalse(sample(382, .45, .32))
+
+    def test_sustained_index_pinch_bridges_one_depth_spike(self):
+        for next_gap, expected in ((.2, True), (.40, False), (.5, False)):
+            with self.subTest(next_gap=next_gap):
+                tracker = HandTracker()
+
+                def read(t, distance):
+                    return tracker.convert(self.pinch_frame(8, distance, .16), t,
+                                           image_size=(800, 400)).right
+
+                for t in range(0, 165, 33):
+                    self.assertTrue(read(t, .2).finger_contacts.thumb_index)
+                spike = read(165, .5)
+                self.assertTrue(spike.finger_contacts.thumb_index)
+                self.assertAlmostEqual(spike.contact_distances["thumb_index"], .5)
+                self.assertIs(read(198, next_gap).finger_contacts.thumb_index, expected)
+
+    def test_depth_guard_does_not_delay_clear_or_unconfirmed_releases(self):
+        for count, elapsed, distance, gap, middle in (
+                (2, 33, .5, .16, 1), (5, 80, .5, .16, 1),
+                (5, 33, .5, .30, 1), (5, 33, .7, .16, 1), (5, 33, .5, .16, .2)):
+            tracker = HandTracker()
+            for i in range(count):
+                tracker.convert(self.pinch_frame(8, .2, .16), i * 33, image_size=(800, 400))
+            result = self.pinch_frame(8, distance, gap, middle)
+            hand = tracker.convert(result, i * 33 + elapsed, image_size=(800, 400)).right
+            self.assertFalse(hand.finger_contacts.thumb_index)
+            self.assertIs(hand.finger_contacts.thumb_middle, middle == .2)
 
     def test_pad_contact_and_distance_output(self):
         coords = points(.40)
