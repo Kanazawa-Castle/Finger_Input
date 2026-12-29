@@ -1,7 +1,8 @@
 import unittest
 from types import SimpleNamespace
 
-from core.recognition import HandTracker, finger_shape
+from core.hand_state import FingerState
+from core.recognition import HandTracker, _open_palm, finger_shape
 
 
 def result(*hands):
@@ -12,7 +13,90 @@ def result(*hands):
     return SimpleNamespace(handedness=labels, hand_landmarks=points, hand_world_landmarks=[])
 
 
+def open_palm_xy():
+    xy = [(0, 0), (-35, 30), (-50, 60), (-60, 90), (-70, 120)]
+    for x in (-36, -12, 12, 36):
+        xy.extend((x, y) for y in (100, 130, 160, 190))
+    return xy
+
+
 class RecognitionTests(unittest.TestCase):
+    def test_thumb_pins_one_outer_finger_only_when_depth_agrees(self):
+        opened = FingerState(True, True, True, True, True)
+        for tip in (16, 20):
+            for sign in (-1, 1):
+                with self.subTest(tip=tip, sign=sign):
+                    xy = open_palm_xy()
+                    xy[4] = xy[tip] = (-28, 90)
+                    points = [(sign*y/800, x/400, 0) for x, y in xy]
+                    world = [(x, y, 0) for x, y in xy]
+                    expected = FingerState(False, True, True, tip != 16, tip != 20)
+                    actual = _open_palm(opened, points, (800, 400), world=world)
+                    self.assertEqual(actual, expected)
+                    world[4] = (-28, 90, 80)
+                    separate = _open_palm(opened, points, (800, 400), world=world)
+                    self.assertEqual(separate, opened)
+
+    def test_outer_finger_correction_requires_extended_neighbor(self):
+        peace = FingerState(False, True, True, False, False)
+        xy = open_palm_xy()
+        xy[4] = xy[16] = xy[20] = (12, 90)
+        points = [(x/800, y/400, 0) for x, y in xy]
+        self.assertEqual(_open_palm(peace, points, (800, 400), world=xy), peace)
+
+    def test_tucked_thumb_uses_palm_orientation_and_scale(self):
+        opened = FingerState(True, True, True, True, True)
+        four = FingerState(False, True, True, True, True)
+        xy = open_palm_xy()
+        xy[4] = (10, 90)
+        for sign in (-1, 1):
+            points = [(sign*y/800, x/400, 0) for x, y in xy]
+            for size in ((800, 400), (200, 100)):
+                self.assertEqual(_open_palm(opened, points, size), four)
+            self.assertEqual(_open_palm(opened, points, (100, 50)), opened)
+            points[4] = (sign*120/800, -70/400, 0)
+            self.assertEqual(_open_palm(four, points, (800, 400), four), opened)
+
+    def test_tucked_thumb_preserves_deliberately_curled_index(self):
+        curled = FingerState(False, False, True, True, True)
+        points = [(x/800, y/400, 0) for x, y in open_palm_xy()]
+        points[4] = (10/800, 90/400, 0)
+        self.assertEqual(_open_palm(curled, points, (200, 100)), curled)
+        points[8] = (-36/800, 100/400, 0)
+        self.assertEqual(_open_palm(curled, points, (800, 400)), curled)
+
+    def test_open_palm_corrects_depth_error_without_holding_next_pose(self):
+        detected = result(("Left", .5, .95))
+        xy = open_palm_xy()
+        world = [SimpleNamespace(x=x, y=y, z=0) for x, y in xy]
+        world[7].z = 60
+        detected.hand_world_landmarks = [world]
+        detected.hand_landmarks = [[SimpleNamespace(x=.5+x/800, y=.8-y/400, z=0)
+                                    for x, y in xy]]
+        tracker = HandTracker()
+        raw = tracker.convert(detected, 33).left
+        self.assertFalse(raw.fingers.index)
+        opened = tracker.convert(detected, 66, image_size=(800, 400)).left
+        self.assertTrue(opened.fingers.index)
+        self.assertEqual(raw.finger_angles, opened.finger_angles)
+        self.assertEqual(opened.movement_delta, (0, 0))
+        detected.hand_landmarks[0][8].y = .55
+        closed = tracker.convert(detected, 99, image_size=(800, 400)).left
+        self.assertFalse(closed.fingers.index)
+
+    def test_open_palm_requires_thumb_and_reliable_image_geometry(self):
+        bent = FingerState(False, True, True, True, True)
+        points = [(x/800, y/400, 0) for x, y in open_palm_xy()]
+        opened = _open_palm(bent, points, (800, 400))
+        self.assertTrue(opened.thumb)
+        self.assertEqual(_open_palm(bent, points, (200, 100)), bent)
+        points[3] = (-59/800, 76/400, 0)
+        points[4] = (-68/800, 93/400, 0)
+        self.assertEqual(_open_palm(bent, points, (800, 400)), bent)
+        self.assertEqual(_open_palm(bent, points, (800, 400), opened), opened)
+        points[4] = (0, .2, 0)
+        self.assertEqual(_open_palm(bent, points, (800, 400), opened), bent)
+
     def test_consistent_motion_catches_up_without_overshoot(self):
         tracker = HandTracker()
         for i in range(12):

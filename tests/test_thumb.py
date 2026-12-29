@@ -1,6 +1,7 @@
 import unittest
+from types import SimpleNamespace
 
-from core.recognition import finger_shape
+from core.recognition import HandTracker, finger_shape
 
 
 def pose(tip, base=(-.2, -.45, 0)):
@@ -12,6 +13,47 @@ def pose(tip, base=(-.2, -.45, 0)):
 
 
 class ThumbTests(unittest.TestCase):
+    def test_peace_margin_needs_recent_same_hand_and_current_geometry(self):
+        def detected(x, side="Left"):
+            points = pose((x, 0, .7))
+            for start, offset in ((5, 0), (9, .25)):
+                points[start:start+4] = [(offset, y, 0) for y in (0, .4, .7, 1)]
+            for start, offset in ((13, .45), (17, 1)):
+                points[start:start+4] = [(offset, 0, 0), (offset, .4, 0),
+                                         (offset, .4, .6), (offset, 0, .6)]
+            world = [[SimpleNamespace(x=a, y=b, z=c) for a, b, c in points]]
+            return SimpleNamespace(handedness=[[SimpleNamespace(category_name=side, score=.95)]],
+                                   hand_landmarks=world, hand_world_landmarks=world)
+
+        tracker = HandTracker()
+        self.assertTrue(tracker.convert(detected(.05), 1).left.fingers.thumb)
+        self.assertFalse(tracker.convert(detected(.3), 34).left.fingers.thumb)
+        self.assertFalse(tracker.convert(detected(.05), 67).left.fingers.thumb)
+        self.assertTrue(tracker.convert(detected(-.7), 100).left.fingers.thumb)
+        tracker.convert(detected(.3), 133)
+        self.assertTrue(tracker.convert(detected(.05), 209).left.fingers.thumb)
+        tracker.convert(detected(.3), 242)
+        self.assertTrue(tracker.convert(detected(.05, "Right"), 275).right.fingers.thumb)
+        self.assertTrue(tracker.convert(detected(.05), 308).left.fingers.thumb)
+
+    def test_peace_thumb_on_folded_fingers_from_either_side(self):
+        for tip, expected in [((.55, 0, .75), False), ((-.8, 0, .75), True),
+                              ((.55, 0, 1.4), True)]:
+            points = pose(tip)
+            for start, x in ((5, 0), (9, .3)):
+                points[start:start+4] = [(x, y, 0) for y in (0, .4, .7, 1)]
+            for start, x in ((13, .65), (17, 1)):
+                points[start:start+4] = [(x, 0, 0), (x, .4, 0), (x, .4, .6), (x, 0, .6)]
+            for world in (points, [(-z, y, x) for x, y, z in points],
+                          [(-x, y, z) for x, y, z in points]):
+                fingers, angles = finger_shape(world)
+                self.assertGreater(min(angles["thumb"]), 175)
+                self.assertIs(fingers.thumb, expected)
+                self.assertEqual((fingers.index, fingers.middle, fingers.ring, fingers.pinky),
+                                 (True, True, False, False))
+            points[13:17] = [(.65, y, 0) for y in (0, .4, .7, 1)]
+            self.assertIs(finger_shape(points)[0].thumb, True)
+
     def test_thumb_resting_on_fist_needs_four_bent_fingers(self):
         points = [(0, 0, 0)] * 21
         points[1:5] = [(0, y, .1) for y in (.1, .5, .9, 1.3)]

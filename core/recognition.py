@@ -9,6 +9,9 @@ CONTACT_TIPS = {"thumb_index": 8, "thumb_middle": 12, "thumb_ring": 16, "thumb_p
 CONTACT_ON = 0.35
 CONTACT_OFF = 0.44
 CONTACT_LIMITS = {pair: (CONTACT_ON, CONTACT_OFF) for pair in CONTACT_TIPS}
+_OPEN = FingerState(True, True, True, True, True)
+_FOUR = FingerState(False, True, True, True, True)
+_PEACE = FingerState(False, True, True, False, False)
 
 
 def _tip_and_pad(world, index, width):
@@ -130,7 +133,7 @@ def _angle(a, b, c):
     return degrees(acos(max(-1, min(1, cosine))))
 
 
-def _thumb_across_palm(world):
+def _thumb_across_palm(world, states, previous):
     """Check opposition in the hand's own 3D frame, independent of camera roll."""
     base, tip, index, pinky = (world[i] for i in (2, 4, 5, 17))
     width = dist(index, pinky)
@@ -138,6 +141,14 @@ def _thumb_across_palm(world):
         return False
     axis = tuple((p - i) / width for i, p in zip(index, pinky))
     across = sum((t - i) * u for t, i, u in zip(tip, index, axis)) / width
+    # A straight thumb may hold the folded fingers down beyond the palm plane.
+    if (states.get("index") is True and states.get("middle") is True
+            and states.get("ring") is False and states.get("pinky") is False):
+        # Hysteresis only while the other four fingers still form a V.
+        crossing, reach = (0.02, 0.52) if previous == _PEACE else (0.08, 0.45)
+        if across >= crossing and any(dist(tip, world[j]) <= reach * width
+                                      for j in (14, 15, 16, 18, 19, 20)):
+            return True
     advance = sum((t - b) * u for t, b, u in zip(tip, base, axis)) / width
     # A raised thumb can project over the palm while remaining far from it.
     nearest = tuple(i + across * width * u for i, u in zip(index, axis))
@@ -191,7 +202,7 @@ def _borderline_finger(wrist, base, tip):
     return None
 
 
-def finger_shape(world):
+def finger_shape(world, *, previous=None):
     """Use metric 3D coordinates so image aspect ratio does not bias angles."""
     if len(world) != 21:
         return FingerState(), None
@@ -226,13 +237,58 @@ def finger_shape(world):
             length = dist(a, b) + dist(b, c) + dist(c, d)
             if dist(a, d) <= 0.85 * length:
                 states["pinky"] = False
-    if "thumb" in angles and (_thumb_across_palm(world) or _thumb_on_fist(world, states)):
+    if "thumb" in angles and (_thumb_across_palm(world, states, previous)
+                              or _thumb_on_fist(world, states)):
         states["thumb"] = False
     return FingerState(**states), angles or None
 
 
 def _xyz(points):
     return tuple((p.x, p.y, p.z) for p in points)
+
+
+def _open_palm(fingers, points, image_size, previous=None, *, world=None):
+    """Resolve open and folded fingers using the projected palm."""
+    if fingers.ring is False and fingers.pinky is False:
+        return fingers
+
+    def gap(i, j):
+        return _pixel_gap(points, image_size, i, j)
+
+    palm = gap(0, 9)
+    width = gap(5, 17)
+    if not (isfinite(palm) and palm >= 20 and 0.5 * palm <= width <= 1.3 * palm):
+        return fingers
+    # A straight thumb can pin just one outer finger against the palm.
+    if world is not None and fingers.index and fingers.middle:
+        for bent, free, extended in ((20, 16, fingers.ring), (16, 20, fingers.pinky)):
+            if (extended and gap(4, bent) <= 0.28 * palm and gap(4, free) >= 0.6 * palm
+                    and 0 < gap(0, bent) <= 1.4 * gap(0, bent - 3)
+                    and gap(0, free) >= 1.5 * gap(0, free - 3) > 0):
+                length = dist(world[0], world[9])
+                if isfinite(length) and length > 1e-6 and dist(world[4], world[bent]) <= 0.5 * length:
+                    return FingerState(False, True, True, free == 16, free == 20)
+    # A thumb near the little-finger knuckle and inside the wrist-to-index
+    # radius is folded across the palm, even if its own joints are straight.
+    thumb_radius = gap(0, 4)
+    index_radius = gap(0, 5)
+    tucked = (0 < thumb_radius <= 1.05 * index_radius and gap(4, 17) <= 0.8 * width)
+    if tucked and fingers.index and fingers.middle and fingers.ring and fingers.pinky:
+        return _FOUR
+    if fingers == _OPEN or palm < 40:
+        return fingers
+    reach = 1.05 if previous == _OPEN else 1.10
+    if not tucked and not (thumb_radius >= reach * index_radius and gap(4, 17) >= width
+                           and gap(2, 4) >= 0.97 * (gap(2, 3) + gap(3, 4)) > 0):
+        return fingers
+    for tip in (20, 16, 12, 8):
+        base = tip - 3
+        if not gap(0, tip) >= 1.6 * gap(0, base) > 0:
+            return fingers
+        length = gap(base, base + 1) + gap(base + 1, tip - 1) + gap(tip - 1, tip)
+        if not gap(base, tip) >= 0.97 * length > 0:
+            return fingers
+    return _FOUR if tucked else _OPEN
 
 
 def _smooth_palm(previous, measured, elapsed_ms, motion=None):
@@ -282,13 +338,17 @@ class HandTracker:
         for side, (_, i, points) in best.items():
             world = result.hand_world_landmarks
             coords = _xyz(world[i]) if i < len(world) else ()
-            fingers, angles = finger_shape(coords)
+            old = getattr(prev, side)
+            elapsed = timestamp_ms - prev.timestamp_ms
+            recent = old.fingers if old is not None and elapsed <= 75 else None
+            fingers, angles = finger_shape(coords, previous=recent)
+            if image_size is not None and angles and len(angles) == 5:
+                fingers = _open_palm(fingers, points, image_size, recent, world=coords)
             palm = tuple(sum(points[j][axis] for j in (0, 5, 9, 13, 17)) / 5
                          for axis in (0, 1))
-            old = getattr(prev, side)
-            reset = old is None or timestamp_ms - prev.timestamp_ms > 500
+            reset = old is None or elapsed > 500
             if not reset:
-                palm = _smooth_palm(old.palm_position, palm, timestamp_ms - prev.timestamp_ms,
+                palm = _smooth_palm(old.palm_position, palm, elapsed,
                                     old.movement_delta)
             distances = contact_distances(coords)
             if image_size is not None:
