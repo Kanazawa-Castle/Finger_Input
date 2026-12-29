@@ -1,4 +1,4 @@
-"""Camera-independent right-hand dial geometry and gesture state."""
+"""Camera-independent left-hand dial geometry and gesture state."""
 from math import atan2, degrees, hypot, isfinite
 
 from .hand_state import HandState
@@ -14,10 +14,13 @@ BENDS = {
     5: (("thumb",), ("index",), ("middle",), ("ring",), ("pinky",)),
     3: (("index",), ("middle",), ("pinky",), ("index", "middle"), ("middle", "pinky")),
 }
-CENTERS = (-40, -20, 0, 20, 40)
-HOLD_MS = 110
-RELEASE_MS = 35
-GAP_MS = 90
+# Indexed by group ID (01..05). On the left palm, the thumb side is on the right.
+CENTERS = (40, 20, 0, -20, -40)
+HOLD_MS = 90
+RELEASE_MS = 25
+GAP_MS = 100
+CENTER_MS = 200
+CENTER_TOLERANCE = 8
 SETTLE_MS = 65
 HYSTERESIS = 2
 DRIFT_LIMIT = 12
@@ -39,7 +42,7 @@ def relative(angle, zero):
     return (angle - zero + 180) % 360 - 180
 
 
-class RightDial:
+class LeftDial:
     def __init__(self):
         self.zero = None
         self.start_angle = None
@@ -58,18 +61,18 @@ class RightDial:
         self.status = "open"
 
     def begin_drop(self):
-        """Suspend selection during a right-fist stroke, retaining the dial center."""
+        """Suspend selection during a left-fist stroke, retaining the dial center."""
         self.locked = True
         self.bend_angle = self.release_ms = self.last_known_ms = None
         self.bridging = False
         self.status = "drop"
 
-    def _calibrate(self, angle, bent, now, arm_ms):
-        if bent != ():
+    def _calibrate(self, angle, opened, now, arm_ms):
+        if not opened:
             self.start_ms = None
             self.status = "open"
             return
-        if self.start_ms is None or abs(relative(angle, self.start_angle)) > 6:
+        if self.start_ms is None or abs(relative(angle, self.start_angle)) > CENTER_TOLERANCE:
             self.start_ms, self.start_angle = now, angle
         self.status = "calibrating"
         if now - self.start_ms >= arm_ms:
@@ -100,19 +103,19 @@ class RightDial:
             if bent is None:
                 self.last_known_ms = None
             self.bend_angle = None
-            self.start_ms = None
         return bent
 
     def update(self, angle, fingers, count, now, arm_ms):
         """Follow quick turns at bend onset, then lock the group until release."""
-        bent = self._read_fingers(fingers, count, now)
         if self.zero is None:
-            if self.bridging and self.start_ms is not None and abs(relative(angle, self.start_angle)) <= 6:
-                self.status = "unknown"
-                return None
-            self._calibrate(angle, bent, now, arm_ms)
+            # One hidden joint need not block centering. Never calibrate on a
+            # known bend or turn an incomplete reading into a key selection.
+            values = [getattr(fingers, name) for name in TRACKED[count]]
+            opened = False not in values and values.count(None) <= 1
+            self._calibrate(angle, opened, now, arm_ms)
             return None
 
+        bent = self._read_fingers(fingers, count, now)
         raw = relative(angle, self.zero)
         self.angle = max(-50, min(50, raw))
         if abs(raw) > 55:
@@ -120,6 +123,12 @@ class RightDial:
             self.release_ms = None
             self.status = "range"
             return None
+        # Keep the needle and group in sync even when one extended digit is
+        # obscured. A partial reading cannot unlock a held key or emit a new one.
+        if bent is None:
+            visible = [getattr(fingers, name) for name in TRACKED[count]]
+            if False not in visible and visible.count(None) == 1:
+                self._rotate(now)
         if bent == ():
             self.bend_angle = None
             self._rotate(now)

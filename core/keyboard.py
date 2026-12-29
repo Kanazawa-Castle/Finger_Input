@@ -1,4 +1,4 @@
-"""Binary, two-hand grid and right-hand dial keyboards."""
+"""Binary, two-hand grid and left-hand dial keyboards."""
 from __future__ import annotations
 
 from collections import deque
@@ -8,7 +8,7 @@ from string import ascii_lowercase, digits
 
 from core.hand_state import HandFrame, HandState
 from core.input_controller import InputController
-from core.keyboard_dial import BENDS, CODES, DIAL, HOLD_MS, RightDial, palm_angle
+from core.keyboard_dial import BENDS, CENTER_MS, CODES, DIAL, GAP_MS, HOLD_MS, LeftDial, palm_angle
 from core.keyboard_fingers import refine_fingers
 from core.recognition import FINGERS
 
@@ -53,7 +53,13 @@ def binary_value(frame: HandFrame) -> int | None:
     return sum(1 << i for i, bit in enumerate(bits) if bit == "0")
 
 
-def is_right_fist(hand: HandState | None) -> bool:
+def grid_bits(hand: HandState | None) -> str:
+    """All six shapes have the same thumb bit. Preserve the saved slot IDs."""
+    bits = full_bits(hand)
+    return "0" + bits[1:] if bits else ""
+
+
+def is_fist(hand: HandState | None) -> bool:
     """Ignore the thumb and tolerate one obscured non-thumb finger."""
     fingers = full_bits(hand)[1:]
     return "1" not in fingers and fingers.count("0") >= 3
@@ -79,8 +85,7 @@ class FistEnter:
         self.previous_ms = None
         self.locked = False
 
-    def update(self, frame: HandFrame, fist: bool, aspect: float) -> bool:
-        hand = frame.right
+    def update(self, hand: HandState | None, now: int, fist: bool, aspect: float) -> bool:
         if fingers_open(hand):
             self.locked = False
         if (self.locked or hand is None
@@ -92,7 +97,7 @@ class FistEnter:
         # Normalize both axes to image height before measuring travel and speed.
         wrist, base = hand.landmarks[0], hand.landmarks[9]
         size = hypot((base[0] - wrist[0]) * aspect, base[1] - wrist[1])
-        now, previous = frame.timestamp_ms, self.previous_ms
+        previous = self.previous_ms
         self.previous_ms = now
         # Keep the sample clock when the user closes and swings at once, but
         # never count travel from a frame without evidence of a grip.
@@ -128,7 +133,7 @@ class FistEnter:
 class KeyboardDecoder:
     """Use one instance per keyboard session, fed only READY frames."""
 
-    def __init__(self, *, hands: Layout = 1, debounce_ms: int = 250, arm_ms: int | None = None,
+    def __init__(self, *, hands: Layout = 1, debounce_ms: int = 160, arm_ms: int | None = None,
                  dial_fingers: int = 5, dial_hold_ms: int = HOLD_MS, romaji: bool = False):
         if debounce_ms < 0:
             raise ValueError("debounce_ms must be non-negative")
@@ -149,7 +154,7 @@ class KeyboardDecoder:
             return 0
         if self._arm_ms is not None:
             return self._arm_ms
-        return 300
+        return CENTER_MS
 
     @arm_ms.setter
     def arm_ms(self, value: int | None) -> None:
@@ -160,6 +165,13 @@ class KeyboardDecoder:
     def adjust_dial_hold(self, change_ms: int) -> None:
         self.dial_hold_ms = max(70, min(300, self.dial_hold_ms + change_ms))
         self._clear_candidate()
+
+    def adjust_hold(self, change_ms: int) -> None:
+        if self.hands == DIAL:
+            self.adjust_dial_hold(change_ms)
+        else:
+            self.debounce_ms = max(80, min(400, self.debounce_ms + change_ms))
+            self._clear_candidate()
 
     def set_layout(self, hands: Layout, keys: dict[PoseCode, str]) -> None:
         """Replace one layout, leaving omitted cells unassigned."""
@@ -196,12 +208,14 @@ class KeyboardDecoder:
     def candidate_key(self) -> str | None:
         return self.key_for(self.candidate_code) if self.candidate_code else None
 
-    def reset(self) -> None:
-        """Clear temporal state. Standard layouts accept the next ready frame."""
-        self.armed = self.hands != DIAL
+    def reset(self, *, keep_center: bool = False) -> None:
+        """On focus changes keep only the calibrated angle, never an input."""
+        center = self.dial.zero if keep_center and self.hands == DIAL else None
+        self.armed = self.hands != DIAL or center is not None
         self.start_since_ms: int | None = None
         self.enter = FistEnter()
-        self.dial = RightDial()
+        self.dial = LeftDial()
+        self.dial.zero = center
         self.recognized_frame: HandFrame | None = None
         self.confirmed_code: PoseCode | None = None
         self.last_frame_id: int | None = None
@@ -210,46 +224,70 @@ class KeyboardDecoder:
     def _clear_candidate(self) -> None:
         self.candidate_code: PoseCode | None = None
         self.candidate_since_ms: int | None = None
+        self._last_pose_ms: int | None = None
+        self._last_pose: str | None = None
+        self._incomplete = False
 
     def _standard(self, frame: HandFrame, io: InputController) -> str | None:
         if self.hands == 1:
             value = binary_value(frame)
+            pose = full_bits(frame.left)
             neutral = value == 0
             code = ("binary", f"{value:05b}") if value is not None else None
         else:
-            code = full_bits(frame.left), full_bits(frame.right)
-            neutral = code[0][1:] == code[1][1:] == "1111"
+            code = grid_bits(frame.left), grid_bits(frame.right)
+            pose = "".join(code) if all(code) else ""
+            neutral = bool(pose) and "01111" in code
+
+        # Keep time across a brief occlusion only if all visible bits agree.
+        # Recheck the gap on recovery, and never send from a partial pose.
+        now = frame.timestamp_ms
+        if self._incomplete and now - self._last_pose_ms > GAP_MS:
+            self._clear_candidate()
+        if "?" in pose:
+            if (self._last_pose and now - self._last_pose_ms <= GAP_MS
+                    and all(a == "?" or a == b for a, b in zip(pose, self._last_pose))):
+                self._incomplete = True
+            else:
+                self._clear_candidate()
+            return None
         if neutral:
             self.confirmed_code = None
         if code is None or code == self.confirmed_code or self.key_for(code) is None:
             self._clear_candidate()
             return None
-        return self._confirm(code, frame.timestamp_ms, io)
+        self._last_pose, self._last_pose_ms = pose, now
+        self._incomplete = False
+        return self._confirm(code, now, io)
 
-    def _drop(self, frame: HandFrame, io: InputController, aspect: float) -> str | None:
-        """Give the right fist exclusive use of a stroke, including its stop."""
+    def _drop(self, hand: HandState, now: int, io: InputController, aspect: float) -> str | None:
+        """Give the fist exclusive use of a stroke, including its stop."""
         self._clear_candidate()
         if self.hands == DIAL:
             self.dial.begin_drop()
-        if not self.enter.update(frame, True, aspect):
+        if not self.enter.update(hand, now, True, aspect):
             return None
         self.confirmed_code = None
         return "enter" if io.key_tap("enter") else None
 
-    def _right_dial(self, frame: HandFrame, io: InputController, aspect: float) -> str | None:
-        angle = palm_angle(frame.right, aspect)
+    def _left_dial(self, frame: HandFrame, io: InputController | None, aspect: float) -> str | None:
+        angle = palm_angle(frame.left, aspect)
         if angle is None:
             self.reset()
             return None
         dial = self.dial
         group = dial.group
-        code = dial.update(angle, frame.right.fingers, self.dial_fingers, frame.timestamp_ms, self.arm_ms)
+        code = dial.update(angle, frame.left.fingers, self.dial_fingers, frame.timestamp_ms, self.arm_ms)
         if dial.gap_expired:
             self._clear_candidate()
         self.armed = dial.zero is not None
         self.start_since_ms = dial.start_ms
         if group != dial.group:
             self.confirmed_code = None
+            self._clear_candidate()
+        if io is None:
+            self._clear_candidate()
+            return None
         if dial.bridging and dial.status == "unknown":
             # A compatible dropout may preserve the timer, but never sends a key.
             return None
@@ -260,9 +298,11 @@ class KeyboardDecoder:
             return None
         return self._confirm(code, frame.timestamp_ms, io)
 
-    def process(self, frame: HandFrame, io: InputController, *, aspect: float = 1.0) -> str | None:
-        """Consume one READY frame and return a key only when emitted."""
-        if ((self.hands == DIAL and frame.right is None)
+    def process(self, frame: HandFrame, io: InputController | None, *, aspect: float = 1.0) -> str | None:
+        """Consume one READY frame. With no output, only track the dial."""
+        if self.hands == DIAL and frame.right is not None:
+            frame = replace(frame, right=None)
+        if ((self.hands == DIAL and frame.left is None)
                 or (frame.left is not None and frame.left.tracking_reset)
                 or (frame.right is not None and frame.right.tracking_reset)):
             self.reset()
@@ -275,15 +315,22 @@ class KeyboardDecoder:
         frame = replace(frame, left=refine_fingers(frame.left, aspect),
                         right=refine_fingers(frame.right, aspect))
         self.recognized_frame = frame
-        if self.armed and is_right_fist(frame.right):
-            return self._drop(frame, io, aspect)
+        if io is None:
+            if self.hands == DIAL:
+                self._left_dial(frame, None, aspect)
+            else:
+                self._clear_candidate()
+            return None
+        stroke_hand = frame.left if self.hands == DIAL else frame.right
+        if self.armed and is_fist(stroke_hand):
+            return self._drop(stroke_hand, frame.timestamp_ms, io, aspect)
         # Keep partial releases out of the key decoder until the fingers reopen.
-        self.enter.update(frame, False, aspect)
+        self.enter.update(stroke_hand, frame.timestamp_ms, False, aspect)
         if self.enter.locked:
             self._clear_candidate()
             return None
         if self.hands == DIAL:
-            return self._right_dial(frame, io, aspect)
+            return self._left_dial(frame, io, aspect)
         return self._standard(frame, io)
 
     def _confirm(self, code: PoseCode, now: int, io: InputController) -> str | None:

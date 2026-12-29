@@ -5,7 +5,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from core.keyboard import CELLS, TWO_HAND_SHAPES, binary_value, full_bits, is_right_fist
+from core.keyboard import CELLS, TWO_HAND_SHAPES, binary_value, grid_bits, is_fist
 from core.keyboard_dial import DIAL
 from .camera_preview import FONT, JP, PANEL_WIDTH, SMALL, _font
 from .camera_trial import describe
@@ -26,7 +26,7 @@ HEIGHT = 158
 MODE_NAMES = {
     1: "片手" if JP else "One",
     2: "両手 6×6" if JP else "Grid 6×6",
-    DIAL: "右手ダイヤル" if JP else "Right dial",
+    DIAL: "左手ダイヤル" if JP else "Left dial",
 }
 SHORT = {"space": "SP", "backspace": "BS", "enter": "Ent", "delete": "Del",
          "left": "<", "right": ">", "up": "Up", "down": "Dn", "tab": "Tab", "esc": "Esc"}
@@ -76,7 +76,7 @@ def layout(hands, row, shape, assignments):
 def status_text(frame, decoder, row, shape):
     if decoder.enter.locked:
         return "Enter 確定   右手を開く" if JP else "Enter sent   Open right hand"
-    if is_right_fist(frame.right):
+    if is_fist(frame.right):
         return "右グーを素早く下げて止める" if JP else "Drop right fist quickly and stop"
     if decoder.hands == 2 and (frame.left is None or frame.right is None):
         return "両手を映してください" if JP else "Show both hands"
@@ -108,6 +108,7 @@ class KeyboardDisplay:
         self.waiting_for_target = False
         self.history = []
         self.probe = False
+        self.sound = True
         self.letters = ""
 
     def confirm(self, key, *, probe=False):
@@ -182,15 +183,19 @@ class KeyboardDisplay:
                 bits = f"{shape:05b}     {plus.join(terms) or '0'} = {shape}"
         else:
             bits = f"L  {describe('keyboard', frame.left)}       R  {describe('keyboard', frame.right)}"
-            row, shape = full_bits(frame.left), full_bits(frame.right)
+            row, shape = grid_bits(frame.left), grid_bits(frame.right)
         draw.text((info_x, 91), bits, font=SMALL if compact else FONT, anchor="lm", fill=MUTED)
         status = TARGET_HINT if self.waiting_for_target else status_text(frame, decoder, row, shape)
         draw.text((14, 131), status, font=SMALL, anchor="lm", fill="white" if decoder.armed else AMBER)
         hint = "F12  STOP" if self.live else ("T  テスト" if JP else "T  Test")
-        if compact:
-            hint = ("右グー ↓ Enter   " if JP else "Fist ↓ Enter   ") + hint
-        else:
-            hint = ("右振り下ろし → Enter    " if JP else "Drop right fist = Enter    ") + hint
+        sound = ("M 音 " if JP else "M Audio ") + ("ON" if self.sound else "OFF")
+        speed = f"+/- {decoder.debounce_ms}ms"
+        drop = "右振り下ろし → Enter" if JP else "Drop right fist = Enter"
+        room = panel.width - 42 - draw.textlength(status, font=SMALL)
+        for part in (sound, speed, drop):
+            extended = f"{part}   {hint}"
+            if draw.textlength(extended, font=SMALL) <= room:
+                hint = extended
         draw.text((panel.width-15, 131), hint, font=SMALL, anchor="rm", fill=MUTED)
 
         if decoder.hands == 2:

@@ -1,4 +1,4 @@
-"""Monochrome right-hand dial within the keyboard preview's color scheme."""
+"""Monochrome left-hand dial within the keyboard preview's color scheme."""
 from functools import lru_cache
 from math import cos, exp, radians, sin
 
@@ -22,7 +22,7 @@ BUTTONS = {5: (403, 15, 475, 51), 3: (480, 15, 552, 51), "edit": (569, 15, 705, 
 KEY_FONT = _font(28) or ImageFont.load_default(28)
 TINY = _font(12) or ImageFont.load_default(12)
 STATUS = {
-    "open": ("右手を開いて正面を設定", "Open right hand to center"),
+    "open": ("左手を開いて正面を設定", "Open left hand to center"),
     "calibrating": ("そのまま保持して正面を設定", "Hold still to center"),
     "ready": ("傾けて選び、指を曲げる", "Tilt, then bend a finger"),
     "release": ("指を伸ばして次の入力へ", "Open hand for next key"),
@@ -32,7 +32,7 @@ STATUS = {
     "invalid": ("表の指だけを曲げてください", "Bend only the indicated fingers"),
     "empty": ("未割り当て", "Unassigned"),
     "holding": ("そのまま保持して確定", "Hold to confirm"),
-    "drop": ("右グーを素早く下げて止める", "Drop right fist quickly and stop"),
+    "drop": ("左グーを素早く下げて止める", "Drop left fist quickly and stop"),
 }
 
 
@@ -54,7 +54,8 @@ def positions(group, elapsed):
     x, y = boxes[group]
     boxes[group] = x, y - lift
     top = min(cy - 39 for cx, cy in boxes if abs(cx - x) < 184)
-    keys = [(x + (i-2)*59, top-71) for i in range(5)]
+    # Keep the logical finger IDs, placing column 1 at the right edge.
+    keys = [(x + (2-i)*59, top-71) for i in range(5)]
     return boxes, keys
 
 
@@ -101,7 +102,9 @@ class DialDisplay:
         draw.line((0, 65, WIDTH, 65), fill=CARD)
         draw.line((736, 0, 736, HEIGHT), fill=CARD)
         draw.line((0, 630, 736, 630), fill=CARD)
-        label(30, 33, "R I G H T   D I A L", FONT, GREEN, "lm")
+        label(30, 33, "L E F T   D I A L", FONT, GREEN, "lm")
+        sound = ("M  音 " if JP else "M  Sound ") + ("ON" if display.sound else "OFF")
+        label(308, 33, sound, SMALL, MUTED)
         for action, box in BUTTONS.items():
             selected = decoder.dial_fingers == action
             if action == "edit":
@@ -156,7 +159,7 @@ class DialDisplay:
         label(702, 661, "".join(history) or "—", KEY_FONT, anchor="rm")
         draw.line((709, 648, 709, 676), fill=GREEN, width=2)
 
-        # Keep the whole mirror image in view, including the right wrist.
+        # Keep the whole mirror image in view, including the left wrist.
         label(763, 33, "LIVE   /   F12 STOP" if display.live else "RECORDER", FONT,
               LIVE if display.live else GREEN, "lm")
         label(1053, 33, f"{decoder.dial_hold_ms} ms", FONT, MUTED, "rm")
@@ -165,26 +168,26 @@ class DialDisplay:
         w, h = round(iw*zoom), round(ih*zoom)
         thumb = cv2.resize(image, (w, h), interpolation=cv2.INTER_AREA)
         preview = cv2.cvtColor(thumb, cv2.COLOR_BGR2RGB)
-        if frame.right and frame.right.landmarks:
-            points = [(round(x*w), round(y*h)) for x, y, _ in frame.right.landmarks]
+        if frame.left and frame.left.landmarks:
+            points = [(round(x*w), round(y*h)) for x, y, _ in frame.left.landmarks]
             for color, thickness in [((0, 0, 0), 4), ((255, 255, 255), 2)]:
                 cv2.line(preview, points[0], points[9], color, thickness, cv2.LINE_AA)
             for name, i in zip((None, *FINGERS), (0, 4, 8, 12, 16, 20)):
-                bent = name and getattr(frame.right.fingers, name) is False
+                bent = name and getattr(frame.left.fingers, name) is False
                 cv2.circle(preview, points[i], 4, (0, 0, 0), -1)
                 cv2.circle(preview, points[i], 3, BENT if bent else (255, 255, 255), -1)
         canvas.paste(Image.fromarray(preview), (908-w//2, 190-h//2))
-        if display.waiting_for_target:
+        if frame.left is None:
+            status = "左手を映してください" if JP else "Show your left hand"
+        elif display.waiting_for_target and decoder.armed:
             status = TARGET_HINT
-        elif frame.right is None:
-            status = "右手を映してください" if JP else "Show your right hand"
         else:
             status = STATUS[dial.status][0 if JP else 1]
             if dial.status == "drop" and decoder.enter.locked:
-                status = "Enter 確定   右手を開く" if JP else "Enter sent   Open right hand"
+                status = "Enter 確定   左手を開く" if JP else "Enter sent   Open left hand"
             names = TRACKED[decoder.dial_fingers]
             missing = [LABELS[decoder.dial_fingers][i] for i, name in enumerate(names)
-                       if getattr(frame.right.fingers, name) is None]
+                       if getattr(frame.left.fingers, name) is None]
             if missing and dial.status in ("open", "unknown"):
                 if JP:
                     status = ("補完中  " if dial.bridging else "不明  ") + "・".join(missing)
@@ -210,8 +213,8 @@ class DialDisplay:
         draw.line((762, 467, 1054, 467), fill=CARD)
         for i, (shortcut, jp, en) in enumerate((
             ("1 / 2 / 3", "片手・両手・ダイヤル", "One / Two / Dial"),
-            ("Space", "変換（初期位置 05-1）", "Convert (default 05-1)"),
-            ("Enter", "右グーを振り下ろす", "Drop right fist"),
+            ("Space", "変換（初期位置 05 の右端）", "Convert (05, rightmost)"),
+            ("Enter", "左グーを振り下ろす", "Drop left fist"),
             ("F", "5本指・3本指の切替", "Toggle finger mode"),
             ("+ / -", "速く・遅く", "Faster / slower"),
             ("R", "正面を再設定", "Recenter"),

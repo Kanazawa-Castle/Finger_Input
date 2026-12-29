@@ -20,17 +20,17 @@ EXPECTED = ("dzbpf", "kstnh", "aiueo", "myrwg", ("space", "backspace", "enter", 
 CAMERA = all(find_spec(name) for name in ("cv2", "mediapipe", "PIL"))
 
 
-def right(angle, bits=OPEN, aspect=16/9, size=0.18):
+def left(angle, bits=OPEN, aspect=16/9, size=0.18):
     states = {"1": True, "0": False, "?": None}
     fingers = FingerState(*(states[bit] for bit in bits))
     points = [(0.52, 0.63, 0)] * 21
     points[9] = (0.52 + size*sin(radians(angle))/aspect, 0.63 - size*cos(radians(angle)), 0)
-    return HandState("right", fingers, landmarks=tuple(points))
+    return HandState("left", fingers, landmarks=tuple(points))
 
 
 def measured(angle=0, aspect=16/9, size=0.18, *, thumb_in=False, index_in=False):
     """Straight thumb joints and ambiguous index, with separately measured fingertips."""
-    hand = right(angle, "1?111", aspect, size)
+    hand = left(angle, "1?111", aspect, size)
     points = list(hand.landmarks)
     c, s = cos(radians(angle)), sin(radians(angle))
     for i, (x, y) in {
@@ -43,7 +43,7 @@ def measured(angle=0, aspect=16/9, size=0.18, *, thumb_in=False, index_in=False)
                    finger_angles={"index": (137., 164.), "thumb": (165., 168.)})
 
 
-class TestRightDial(unittest.TestCase):
+class TestLeftDial(unittest.TestCase):
     def setUp(self):
         self.frames = MockFrames()
         self.log = Recorder()
@@ -52,11 +52,11 @@ class TestRightDial(unittest.TestCase):
         self.decoder = KeyboardDecoder(hands=DIAL)
 
     def feed(self, angle=0, bits=OPEN, ms=33, **kwargs):
-        hand = right(angle, bits, **kwargs) if angle is not None else None
+        hand = left(angle, bits, **kwargs) if angle is not None else None
         return self.feed_hand(hand, ms, kwargs.get("aspect", 16/9))
 
     def feed_hand(self, hand, ms=33, aspect=16/9):
-        frame = self.frames.next(right=hand, step_ms=ms)
+        frame = self.frames.next(left=hand, step_ms=ms)
         if self.io.update(frame):
             return self.decoder.process(frame, self.io, aspect=aspect)
         self.decoder.reset()
@@ -86,7 +86,7 @@ class TestRightDial(unittest.TestCase):
             for i, row in enumerate(EXPECTED):
                 for bits, key in zip(shapes, row):
                     with self.subTest(count=count, key=key):
-                        self.tap(9 + (i-2)*20, bits, key)
+                        self.tap(9 + (2-i)*20, bits, key)
         expected = [(action, key) for row in EXPECTED for key in row
                     for action in ("key_press", "key_release")]
         self.assertEqual(self.log.events, expected*2)
@@ -94,9 +94,9 @@ class TestRightDial(unittest.TestCase):
     def test_aspect_distance_calibration_and_wraparound(self):
         for aspect in (1, 4/3, 16/9):
             for size in (0.08, 0.3):
-                self.assertAlmostEqual(palm_angle(right(-27, aspect=aspect, size=size), aspect), -27)
+                self.assertAlmostEqual(palm_angle(left(-27, aspect=aspect, size=size), aspect), -27)
         self.arm(175)
-        self.tap(-165, SINGLE[0], "m")
+        self.tap(-165, SINGLE[0], "k")
         self.assertAlmostEqual(self.decoder.dial.angle, 20)
 
     def test_refine_uses_relative_positions_and_preserves_source(self):
@@ -119,12 +119,12 @@ class TestRightDial(unittest.TestCase):
     def test_thumb_and_index_with_camera_geometry(self):
         self.arm()
         self.feed_hand(measured(thumb_in=True))
-        self.assertEqual(self.feed_hand(measured(thumb_in=True), 110), "a")
-        self.assertFalse(self.decoder.recognized_frame.right.fingers.thumb)
+        self.assertEqual(self.feed_hand(measured(thumb_in=True), 90), "a")
+        self.assertFalse(self.decoder.recognized_frame.left.fingers.thumb)
         self.feed_hand(measured())
         self.feed_hand(measured(index_in=True), 40)
-        self.assertEqual(self.feed_hand(measured(index_in=True), 110), "i")
-        self.assertFalse(self.decoder.recognized_frame.right.fingers.index)
+        self.assertEqual(self.feed_hand(measured(index_in=True), 90), "i")
+        self.assertFalse(self.decoder.recognized_frame.left.fingers.index)
         self.assertEqual(self.log.events, [("key_press", "a"), ("key_release", "a"),
                                            ("key_press", "i"), ("key_release", "i")])
 
@@ -145,32 +145,32 @@ class TestRightDial(unittest.TestCase):
         self.feed(0, SINGLE[1])
         self.feed(0, SINGLE[1], 70)
         self.feed(0, "1?111", 45)
-        self.assertIsNone(self.feed(0, SINGLE[1], 46))
-        self.assertIsNone(self.feed(0, SINGLE[1], 109))
+        self.assertIsNone(self.feed(0, SINGLE[1], 56))
+        self.assertIsNone(self.feed(0, SINGLE[1], 89))
         self.assertEqual(self.feed(0, SINGLE[1], 1), "i")
 
     def test_turn_during_bend_commits_only_new_group(self):
         self.arm()
-        self.feed(-20, SINGLE[1])
+        self.feed(20, SINGLE[1])
         self.assertEqual(self.decoder.candidate_key, "s")
-        self.feed(-40, SINGLE[1], 45)
+        self.feed(40, SINGLE[1], 45)
         self.assertEqual(self.decoder.candidate_key, "z")
-        self.assertIsNone(self.feed(-40, SINGLE[1], 109))
-        self.assertEqual(self.feed(-40, SINGLE[1], 1), "z")
+        self.assertIsNone(self.feed(40, SINGLE[1], 89))
+        self.assertEqual(self.feed(40, SINGLE[1], 1), "z")
         self.assertEqual(self.log.events, [("key_press", "z"), ("key_release", "z")])
 
     def test_speed_limits_and_switching_layouts(self):
-        self.assertEqual(self.decoder.arm_ms, 300)
+        self.assertEqual(self.decoder.arm_ms, 200)
         self.decoder.set_hands(1)
         self.assertEqual(self.decoder.arm_ms, 0)
         self.decoder.set_hands(DIAL)
         self.arm()
         self.feed(0, SINGLE[1])
         self.decoder.adjust_dial_hold(-20)
-        self.assertEqual(self.decoder.dial_hold_ms, 90)
+        self.assertEqual(self.decoder.dial_hold_ms, 70)
         self.assertIsNone(self.decoder.candidate_key)
         self.feed(0, SINGLE[1])
-        self.assertIsNone(self.feed(0, SINGLE[1], 89))
+        self.assertIsNone(self.feed(0, SINGLE[1], 69))
         self.assertEqual(self.feed(0, SINGLE[1], 1), "i")
         self.decoder.adjust_dial_hold(-1000)
         self.assertEqual(self.decoder.dial_hold_ms, 70)
@@ -180,40 +180,53 @@ class TestRightDial(unittest.TestCase):
             with self.assertRaises(ValueError):
                 KeyboardDecoder(dial_hold_ms=invalid)
 
-    def test_calibration_requires_stable_known_open_hand(self):
+    def test_calibration_tolerates_one_obscured_finger_but_not_bends(self):
         self.feed()
         self.feed()
-        self.feed(15, ms=500)
-        self.feed(15, "?1111", 500)
-        self.feed(15, ms=500)
+        self.feed(15, ms=200)
         self.assertFalse(self.decoder.armed)
-        self.feed(15, ms=500)
+        self.feed(15, "0?111", 200)
+        self.feed(15, "??111", 200)
+        self.feed(15, "?1111", 200)
+        self.assertFalse(self.decoder.armed)
+        self.feed(15, "1?111", 200)
         self.assertTrue(self.decoder.armed)
+        self.assertAlmostEqual(self.decoder.dial.zero, 15)
         self.assertEqual(self.log.events, [])
 
-    def test_calibration_bridges_only_a_compatible_short_gap(self):
-        self.feed()
-        self.feed()
-        self.feed(ms=260)
-        self.feed(bits="0?111", ms=40)
-        self.feed(ms=20)
+    def test_right_hand_alone_never_arms_or_types(self):
+        for bits in (OPEN, OPEN, OPEN, SINGLE[0], SINGLE[0]):
+            frame = self.frames.next(right=replace(left(0, bits), handedness="right"), step_ms=300)
+            if self.io.update(frame):
+                self.decoder.process(frame, self.io)
         self.assertFalse(self.decoder.armed)
-        self.feed(ms=260)
-        self.feed(bits="1?111", ms=40)
-        self.assertFalse(self.decoder.armed)
-        self.feed(ms=20)
-        self.assertTrue(self.decoder.armed)
         self.assertEqual(self.log.events, [])
+
+    def test_center_and_rotate_before_focus_without_sending_any_keys(self):
+        for angle, bits in ((0, OPEN), (0, OPEN), (0, OPEN), (20, "?1111"),
+                            (20, SINGLE[1]), (20, SINGLE[1])):
+            frame = self.frames.next(left=left(angle, bits), step_ms=200)
+            if self.io.update(frame):
+                self.assertIsNone(self.decoder.process(frame, None, aspect=16/9))
+                if angle == 20:
+                    self.assertEqual(self.decoder.dial.group, 1)
+        self.assertIsNone(self.decoder.candidate_key)
+        self.assertEqual(self.log.events, [])
+        self.decoder.reset(keep_center=True)
+        self.assertTrue(self.decoder.armed)
+        self.assertIsNone(self.feed(20, SINGLE[1]))
+        self.assertEqual(self.feed(20, SINGLE[1], 90), "s")
+        self.assertEqual(self.log.events, [("key_press", "s"), ("key_release", "s")])
 
     def test_hysteresis_lock_and_drift_reject(self):
         self.arm()
-        for angle, index in [(11, 2), (13, 3), (9, 3), (7, 2), (-11, 2), (-13, 1),
-                             (-31, 1), (-33, 0), (-29, 0), (-27, 1), (-9, 1)]:
+        for angle, index in [(11, 2), (13, 1), (9, 1), (7, 2), (-11, 2), (-13, 3),
+                             (-31, 3), (-33, 4), (-29, 4), (-27, 3), (-9, 3)]:
             self.feed(angle)
             self.assertEqual(self.decoder.dial.group, index)
         self.feed(-9, SINGLE[1])
-        self.assertEqual(self.feed(-5, SINGLE[1], 200), "s")
-        self.assertEqual(self.decoder.confirmed_code, ("02", "2"))
+        self.assertEqual(self.feed(-5, SINGLE[1], 200), "y")
+        self.assertEqual(self.decoder.confirmed_code, ("04", "2"))
         self.feed(20)
         self.assertIsNone(self.decoder.confirmed_code)
         self.feed(20, ms=90)
@@ -221,14 +234,14 @@ class TestRightDial(unittest.TestCase):
         self.feed(35, SINGLE[2], 200)
         self.feed(20, SINGLE[2], 300)
         self.assertIsNone(self.decoder.candidate_key)
-        self.assertEqual(self.log.events, [("key_press", "s"), ("key_release", "s")])
+        self.assertEqual(self.log.events, [("key_press", "y"), ("key_release", "y")])
 
     def test_repeat_needs_release_and_unknown_resets_hold(self):
         self.arm()
         self.tap(0, SINGLE[1], "i")
         self.feed(0, "1?111")
         self.feed()
-        self.feed(ms=15)
+        self.feed(ms=5)
         self.feed(0, SINGLE[1], 19)
         self.feed(0, SINGLE[1], 300)
         self.assertEqual(len(self.log.events), 2)
@@ -237,7 +250,7 @@ class TestRightDial(unittest.TestCase):
         self.feed(0, SINGLE[1])
         self.feed(0, "1?111", 180)
         self.feed(0, SINGLE[1])
-        self.assertIsNone(self.feed(0, SINGLE[1], 109))
+        self.assertIsNone(self.feed(0, SINGLE[1], 89))
         self.assertEqual(self.feed(0, SINGLE[1], 1), "i")
 
     def test_two_finger_transition_restarts_timer(self):
@@ -245,7 +258,7 @@ class TestRightDial(unittest.TestCase):
         self.arm()
         self.feed(0, THREE[0])
         self.feed(0, THREE[3], 150)
-        self.assertIsNone(self.feed(0, THREE[3], 109))
+        self.assertIsNone(self.feed(0, THREE[3], 89))
         self.assertEqual(self.feed(0, THREE[3], 1), "e")
 
     def test_missing_data_range_and_switch_cancel_input(self):
@@ -308,7 +321,13 @@ class TestRightDial(unittest.TestCase):
             editor = KeyboardSettings(self.decoder, path)
             editor.open()
             editor.render(1004, 698)
-            self.assertEqual(sum(action == "select" for _, action, _ in editor.targets), 25)
+            displayed = [code for _, action, code in editor.targets if action == "select"]
+            self.assertEqual(displayed, [(f"{row:02}", str(col))
+                                         for row in range(5, 0, -1) for col in range(5, 0, -1)])
+            self.assertEqual(editor.selected, ("05", "5"))
+            for code in displayed[1:]:
+                editor.key(9)
+                self.assertEqual(editor.selected, code)
             editor.assign("7")
             editor.save()
             self.assertEqual(set(json.loads(path.read_text())), {"version", "1", "2", "dial"})
@@ -328,19 +347,20 @@ class TestRightDial(unittest.TestCase):
         from examples.camera_trial import CameraTrial
 
         # Use a wide image where -20 degrees would be decoded incorrectly
-        # without aspect correction. Only the right hand is present.
+        # without aspect correction. The right mouse hand repeatedly leaves and re-enters.
         sequence = [
             (0, OPEN, 33), (0, OPEN, 33), (0, THREE[0], 33),
             (0, "?11?1", 33), (0, "?11?1", 500), (-20, "?11?1", 33),
             (-20, THREE[0], 33), (-20, THREE[0], 200), (0, OPEN, 33),
             (0, OPEN, 500), (0, SINGLE[0], 33), (0, SINGLE[0], 250),
         ]
-        data = [self.frames.next(right=right(angle, bits), step_ms=ms)
-                for angle, bits, ms in sequence]
+        mouse = replace(left(-40, "00000"), handedness="right")
+        data = [self.frames.next(left=left(angle, bits), right=mouse if i % 2 else None, step_ms=ms)
+                for i, (angle, bits, ms) in enumerate(sequence)]
         clock = iter(frame.timestamp_ms for frame in data)
         trial = CameraTrial("keyboard", clock_ms=clock.__next__)
         image = np.zeros((540, 960, 3), dtype=np.uint8)
-        args = SimpleNamespace(camera=0, hands=1, device="cpu", frames=len(data))
+        args = SimpleNamespace(camera=0, hands=1, device="cpu", frames=len(data), mute=True)
         with (TemporaryDirectory() as tmp, trial.io, patch.object(camera, "camera_preview") as preview,
               patch.object(camera, "LatestFrame") as stream, patch.object(camera, "cv2") as cv):
             stream.return_value.__enter__.return_value.take.side_effect = [
@@ -363,7 +383,7 @@ class TestRightDial(unittest.TestCase):
 
             cv.waitKey.side_effect = poll
             camera.preview(args, trial.io, trial=trial, settings_path=Path(tmp) / "keys.json")
-        self.assertEqual(trial.log.events, [("key_press", "k"), ("key_release", "k")])
+        self.assertEqual(trial.log.events, [("key_press", "m"), ("key_release", "m")])
         self.assertEqual(cv.imshow.call_count, len(data))
 
     @unittest.skipUnless(CAMERA, "Camera dependencies are optional")
@@ -425,21 +445,24 @@ class TestRightDial(unittest.TestCase):
         image = np.zeros((360, 640, 3), dtype=np.uint8)
         self.arm()
         for i in range(5):
-            angle = (i-2)*20
+            angle = (2-i)*20
             self.feed(angle)
             self.feed(angle, ms=250)
             boxes, keys = positions(i, 250)
             self.assertEqual(boxes[i][0], keys[2][0])
-            self.assertGreater(keys[0][0], 26)
-            self.assertLess(keys[-1][0]+26, 736)
+            for items in (boxes, keys):
+                self.assertTrue(all(a[0] > b[0] for a, b in zip(items, items[1:])))
+            self.assertGreater(keys[-1][0], 26)
+            self.assertLess(keys[0][0]+26, 736)
             self.assertGreater(keys[2][1]-26, 65)
             for x, y in boxes:
                 for kx, ky in keys:
                     if abs(kx-x) < 66:
                         self.assertLess(ky+46, y-39)
-            x, y = keys[1]
+            # The rightmost candidate is the left thumb (a in the center group).
+            x, y = max(keys)
             before = dial.render(image, self.frames.previous, self.decoder, display, WIDTH, HEIGHT)
-            self.tap(angle, SINGLE[1], EXPECTED[i][1])
+            self.tap(angle, SINGLE[0], EXPECTED[i][0])
             after = dial.render(image, self.frames.previous, self.decoder, display, WIDTH, HEIGHT)
             self.assertLess(before[y-17, x-17, 0], 100)
             self.assertEqual(after[y-17, x-17, 0], 255)
@@ -448,7 +471,7 @@ class TestRightDial(unittest.TestCase):
                 self.assertTrue(np.array_equal(face[:, :, 0], face[:, :, 1]))
                 self.assertTrue(np.array_equal(face[:, :, 1], face[:, :, 2]))
             self.feed(angle)
-            self.assertEqual(self.decoder.confirmed_code, (f"{i+1:02}", "2"))
+            self.assertEqual(self.decoder.confirmed_code, (f"{i+1:02}", "1"))
 
 
 if __name__ == "__main__":

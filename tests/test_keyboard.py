@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 
 from core.hand_state import FingerState, HandState
 from core.input_controller import InputController, Recorder
-from core.keyboard import CELLS, KeyboardDecoder, is_right_fist
+from core.keyboard import CELLS, KeyboardDecoder, is_fist
 from core.keyboard_dial import BENDS, DIAL, TRACKED
 from core.recognition import FINGERS
 from core.mock_data import MockFrames
@@ -53,7 +53,7 @@ class TestKeyboardDecoder(unittest.TestCase):
 
     def tap(self, left, right=None, *, y=None):
         self.assertIsNone(self.feed(left, right, y=y))
-        self.assertIsNone(self.feed(left, right, 249, y=y))
+        self.assertIsNone(self.feed(left, right, self.decoder.debounce_ms - 1, y=y))
         return self.feed(left, right, 1, y=y)
 
     def assert_taps(self, keys):
@@ -93,7 +93,7 @@ class TestKeyboardDecoder(unittest.TestCase):
         self.decoder.set_hands(2)
         self.assertIsNone(self.decoder.candidate_key)
         self.feed(DUAL[0], DUAL[0])
-        self.assertIsNone(self.feed(DUAL[0], "?0001", 250))
+        self.assertIsNone(self.feed(DUAL[0], "?0?01", 250))
         self.assertIsNone(self.decoder.candidate_key)
         self.feed(DUAL[0], DUAL[0])
         self.feed(DUAL[0], None, 250)
@@ -109,7 +109,7 @@ class TestKeyboardDecoder(unittest.TestCase):
     def test_no_thumb_free_stroke_conflicts_with_any_assignable_pose(self):
         for thumb in "01?":
             grip = thumb + "0000"
-            self.assertTrue(is_right_fist(hand("right", grip)))
+            self.assertTrue(is_fist(hand("right", grip)))
             self.assertNotIn(grip, {code[1] for code in CELLS[2]})
         # Every possible dial column requires at least one non-thumb finger open.
         for count, bends in BENDS.items():
@@ -118,16 +118,16 @@ class TestKeyboardDecoder(unittest.TestCase):
                 for rest in product("01?", repeat=len(free)):
                     unknown = dict(zip(free, rest))
                     bits = "".join(unknown.get(name, "0" if name in bend else "1") for name in FINGERS)
-                    self.assertFalse(is_right_fist(hand("right", bits)), bits)
+                    self.assertFalse(is_fist(hand("right", bits)), bits)
 
     def test_right_drop_cancels_candidate_and_locks_until_open_across_modes(self):
-        for mode, count in ((1, 5), (2, 5), (DIAL, 5), (DIAL, 3)):
-            with self.subTest(mode=mode, fingers=count):
-                self.decoder = KeyboardDecoder(hands=mode, dial_fingers=count)
-                left = None if mode == DIAL else DUAL[0] if mode == 2 else "01111"
+        for mode in (1, 2):
+            with self.subTest(mode=mode):
+                self.decoder = KeyboardDecoder(hands=mode)
+                left = DUAL[0] if mode == 2 else "01111"
                 for step in (33, 33, 300):
-                    self.feed(left if mode == DIAL else PALM, PALM, step, right_y=0.3, size=0.12)
-                right = {DIAL: "10111", 2: DUAL[0]}.get(mode, PALM)
+                    self.feed(PALM, PALM, step, right_y=0.3, size=0.12)
+                right = DUAL[0] if mode == 2 else PALM
                 self.feed(left, right, right_y=0.3, size=0.12)
                 self.assertIsNotNone(self.decoder.candidate_key)
                 self.down(left=left, right="10000")
@@ -136,7 +136,7 @@ class TestKeyboardDecoder(unittest.TestCase):
                 self.down(left=left, right="10000")
                 self.feed(left, "?1111", right_y=0.3, size=0.12)
                 self.down(left=left, right="?0000")
-        self.assert_taps(["enter"] * 8)
+        self.assert_taps(["enter"] * 4)
 
     def test_releasing_right_fist_does_not_type_a_partial_shape(self):
         self.decoder = KeyboardDecoder(hands=2)
@@ -147,19 +147,72 @@ class TestKeyboardDecoder(unittest.TestCase):
         self.assertEqual(self.tap(DUAL[0], DUAL[0]), "a")
         self.assert_taps(["enter", "a"])
 
-    def test_dial_drop_keeps_calibration_and_regular_enter(self):
-        self.decoder = KeyboardDecoder(hands=DIAL)
-        for step in (33, 33, 300):
-            self.feed(None, PALM, step, right_y=0.3, size=0.12)
-        self.down(left=None, right="00000")
-        self.assertTrue(self.decoder.armed)
-        self.assertEqual(self.decoder.dial.zero, 0)
-        for step in (33, 40):
-            self.feed(None, PALM, step, right_y=0.3, size=0.12)
-        self.decoder.dial.zero = -40
-        self.feed(None, "11011", right_y=0.3, size=0.12)
-        self.feed(None, "11011", 110, right_y=0.3, size=0.12)
-        self.assert_taps(["enter", "enter"])
+    def test_left_dial_drop_keeps_center_and_ignores_right_fist(self):
+        for count in (3, 5):
+            self.decoder = KeyboardDecoder(hands=DIAL, dial_fingers=count)
+
+            def sample(bits, y=0.3, ms=40):
+                frame = self.frames.next(left=hand("left", bits, y, size=0.12),
+                                         right=hand("right", FIST, y, size=0.12), step_ms=ms)
+                if self.io.update(frame):
+                    return self.decoder.process(frame, self.io)
+
+            for ms in (33, 33, 200):
+                sample(PALM, ms=ms)
+            sample("10111")
+            self.assertIsNotNone(self.decoder.candidate_key)
+            for grip in ("10000", "?0000"):
+                for y in (0.3, 0.3, 0.36, 0.42, 0.42, 0.42):
+                    sample(grip, y)
+                self.assertTrue(self.decoder.enter.locked)
+                self.assertIsNone(self.decoder.candidate_key)
+                sample(OPEN)
+                self.assertFalse(self.decoder.enter.locked)
+            self.assertEqual(self.decoder.dial.zero, 0)
+            sample(PALM)
+            sample(PALM)
+            sample("10111")
+            self.assertEqual(sample("10111", ms=90), "i" if count == 5 else "a")
+        self.assert_taps(["enter", "enter", "a", "enter", "enter", "i"])
+
+    def test_standard_hold_bridges_only_a_short_compatible_gap(self):
+        for mode, pose, gap, other in ((1, "01111", "0?111", None), (2, "10001", "10?01", "?0001")):
+            self.decoder = KeyboardDecoder(hands=mode)
+            self.feed(PALM, other)
+            self.feed(pose, other)
+            self.feed(pose, other, 100)
+            self.assertIsNone(self.feed(gap, other, 60))
+            self.assertEqual(self.feed(pose, other, 30), "a")
+            self.feed(PALM, other)
+            self.feed(pose, other)
+            self.feed(gap, other, 90)
+            self.assertIsNone(self.feed(pose, other, 70))
+            self.feed("11?11", other)
+            self.assertIsNone(self.decoder.candidate_key)
+        self.assert_taps("aa")
+
+    def test_grid_thumbs_are_free_and_one_open_hand_allows_repeat(self):
+        self.decoder = KeyboardDecoder(hands=2)
+        self.feed(PALM, PALM)
+        for left, right in (("10001", "?0001"), ("?0001", "00001"), ("00001", "10001")):
+            self.assertEqual(self.tap(left, right), "a")
+            self.feed(left, "?1111")
+        self.assert_taps("aaa")
+
+    def test_speed_shortcuts_cancel_candidate_and_keep_dial_separate(self):
+        self.feed(PALM)
+        self.feed("01111")
+        self.decoder.adjust_hold(-20)
+        self.assertIsNone(self.decoder.candidate_key)
+        self.assertEqual(self.decoder.debounce_ms, 140)
+        self.decoder.adjust_hold(-500)
+        self.assertEqual(self.decoder.debounce_ms, 80)
+        self.decoder.adjust_hold(500)
+        self.assertEqual(self.decoder.debounce_ms, 400)
+        self.decoder.set_hands(DIAL)
+        self.decoder.adjust_hold(-20)
+        self.assertEqual(self.decoder.dial_hold_ms, 70)
+        self.assertEqual(self.decoder.debounce_ms, 400)
 
     def test_romaji_sends_ime_on_then_kana_conversion_and_confirmation(self):
         self.decoder = KeyboardDecoder(hands=2, romaji=True)
@@ -175,6 +228,24 @@ class TestKeyboardDecoder(unittest.TestCase):
                                   ("gakkou", "がっこう"), ("kyou", "きょう"), ("sya", "しゃ"),
                                   ("k", "k"), ("sushi", "すし"), ("kannzi", "かんじ")):
             self.assertEqual(reading(letters), expected)
+
+    def test_key_click_is_short_and_survives_an_unavailable_audio_device(self):
+        import sys
+        import wave
+        from io import BytesIO
+        from unittest.mock import Mock, patch
+        from examples.keyboard_sound import click_wav, play_click
+
+        with wave.open(BytesIO(click_wav()), "rb") as wav:
+            self.assertEqual(wav.getnchannels(), 1)
+            self.assertLess(wav.getnframes() / wav.getframerate(), 0.05)
+            self.assertTrue(any(wav.readframes(wav.getnframes())))
+        sound = Mock(SND_MEMORY=4, SND_NODEFAULT=2)
+        with patch.dict(sys.modules, winsound=sound):
+            play_click()
+            sound.PlaySound.assert_called_once_with(click_wav(), 6)
+            sound.PlaySound.side_effect = RuntimeError("No audio device")
+            play_click()
 
     def stroke(self, positions, *, size=0.12, step=40, left=OPEN, right=FIST):
         for x, y in positions:
@@ -380,7 +451,7 @@ class TestKeyboardDecoder(unittest.TestCase):
         image = np.zeros((360, 640, 3), dtype=np.uint8)
         canvas = np.zeros((540, 640 + PANEL_WIDTH, 3), dtype=np.uint8)
         with (TemporaryDirectory() as tmp,
-              patch("sys.argv", ["keyboard_camera", "--live", "--romaji", "--frames", "8"]),
+              patch("sys.argv", ["keyboard_camera", "--live", "--romaji", "--mute", "--frames", "8"]),
               patch("builtins.input", return_value="") as confirm,
               patch("core.windows.windows_input", return_value=InputController(log)) as backend,
               patch.object(camera, "_external_window", side_effect=[None, None, 123, 123, 456, 456, None]),
@@ -422,7 +493,8 @@ class TestKeyboardDecoder(unittest.TestCase):
         image = np.zeros((360, 640, 3), dtype=np.uint8)
         canvas = np.zeros((540, 640 + PANEL_WIDTH, 3), dtype=np.uint8)
         args = SimpleNamespace(camera=0, hands=1, device="cpu", frames=len(data))
-        with (trial.io, patch.object(camera, "camera_preview") as preview,
+        with (trial.io, patch.object(camera, "play_click") as click,
+              patch.object(camera, "camera_preview") as preview,
               patch.object(camera, "LatestFrame") as stream,
               patch.object(camera, "cv2") as cv):
             stream.return_value.__enter__.return_value.take.side_effect = [
@@ -431,9 +503,10 @@ class TestKeyboardDecoder(unittest.TestCase):
             preview.render.return_value = canvas
             cv.flip.return_value = image
             cv.getWindowProperty.return_value = 1
-            cv.waitKey.side_effect = [ord("2"), -1, -1, -1, ord("1"), -1, -1, -1, -1]
+            cv.waitKey.side_effect = [ord("2"), -1, -1, -1, ord("1"), ord("m"), -1, -1, -1]
             with TemporaryDirectory() as tmp:
                 camera.preview(args, trial.io, trial=trial, settings_path=Path(tmp) / "test.json")
+        click.assert_called_once_with()
         self.assertEqual(trial.log.events, [
             ("key_press", "f"), ("key_release", "f"), ("key_press", "a"), ("key_release", "a")
         ])

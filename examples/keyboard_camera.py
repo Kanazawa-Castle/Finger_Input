@@ -1,6 +1,8 @@
-"""Keyboard preview. 1 left, 2 grid, 3 dial, S bindings."""
+"""Keyboard preview. 1 left, 2 grid, 3 left dial, S bindings."""
 import argparse
 import os
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 
 import cv2
 
@@ -11,6 +13,7 @@ from . import camera_preview
 from .camera_trial import CameraTrial, load_handler
 from .keyboard_dial import DialDisplay
 from .keyboard_display import HEIGHT, PANEL_WIDTH, KeyboardDisplay
+from .keyboard_sound import play_click
 from .keyboard_settings import PREFERENCE, KeyboardSettings
 from .latest_frame import LatestFrame
 
@@ -35,6 +38,7 @@ def preview(args, io, *, trial=None, settings_path=PREFERENCE):
                               romaji=getattr(args, "romaji", False))
     settings = KeyboardSettings(decoder, settings_path)
     display = KeyboardDisplay(live=trial is None, romaji=decoder.romaji)
+    display.sound = not getattr(args, "mute", False)
     target = None
     dial_display = DialDisplay()
 
@@ -57,7 +61,7 @@ def preview(args, io, *, trial=None, settings_path=PREFERENCE):
             camera.release()
             raise
 
-        with LatestFrame(camera) as stream:
+        with LatestFrame(camera) as stream, ThreadPoolExecutor(max_workers=1) as audio:
             while io.state.running:
                 timestamp, image = stream.take()
                 if timestamp <= tracker.previous.timestamp_ms:
@@ -65,7 +69,12 @@ def preview(args, io, *, trial=None, settings_path=PREFERENCE):
                 if image.shape[1] > 960:
                     image = cv2.resize(image, (960, round(960 * image.shape[0] / image.shape[1])))
                 image = cv2.flip(image, 1)
+                camera_preview._brighten_if_dark(image)
                 frame = camera_preview.detect(model, tracker, image, timestamp)
+                # Filter before io.update: a mouse hand entering or leaving the
+                # frame must not reset the dial or invalidate an ongoing hold.
+                if decoder.hands == DIAL and frame.right is not None:
+                    frame = replace(frame, right=None)
                 count += 1
                 if trial is not None:
                     trial.update(frame)
@@ -75,16 +84,18 @@ def preview(args, io, *, trial=None, settings_path=PREFERENCE):
                     window = _external_window() if count > 1 else None
                     if window != target:
                         target = window
-                        decoder.reset()
+                        decoder.reset(keep_center=True)
                         decoder.ime_pending = decoder.romaji
                         display.letters = ""
                     display.waiting_for_target = window is None
-                    ready = ready and not display.waiting_for_target
                 if ready and not settings.editing:
-                    confirmed = decoder.process(frame, io, aspect=image.shape[1]/image.shape[0])
+                    output = None if display.waiting_for_target else io
+                    confirmed = decoder.process(frame, output, aspect=image.shape[1]/image.shape[0])
                     frame = decoder.recognized_frame or frame
                     if confirmed is not None:
                         display.confirm(confirmed)
+                        if display.sound:
+                            audio.submit(play_click)
                         print(f"[KEY CONFIRMED] {confirmed}", flush=True)
                 else:
                     decoder.reset()
@@ -115,8 +126,10 @@ def preview(args, io, *, trial=None, settings_path=PREFERENCE):
                     decoder.set_dial_fingers(3 if decoder.dial_fingers == 5 else 5)
                 elif decoder.hands == DIAL and key in (ord("r"), ord("R")):
                     decoder.reset()
-                elif decoder.hands == DIAL and key in (ord("+"), ord("="), ord("-")):
-                    decoder.adjust_dial_hold(20 if key == ord("-") else -20)
+                elif key in (ord("+"), ord("="), ord("-")):
+                    decoder.adjust_hold(20 if key == ord("-") else -20)
+                elif key in (ord("m"), ord("M")):
+                    display.sound = not display.sound
                 if trial is not None and ready and key in (ord("t"), ord("T")):
                     trial.probe()
                     display.confirm("a", probe=True)
@@ -133,10 +146,11 @@ def main(*, live=False):
     layout.add_argument("--hands", type=int, choices=(1, 2), default=1,
                         help="1 left (default), 2 two-hand grid")
     layout.add_argument("--dial", action="store_const", dest="hands", const=DIAL,
-                        help="Start in right-hand dial mode")
+                        help="Start in left-hand dial mode")
     parser.add_argument("--dial-fingers", type=int, choices=(3, 5), default=5)
     parser.add_argument("--dial-hold-ms", type=int, default=HOLD_MS,
                         help="Dial confirmation time in ms (70-300, default %(default)s)")
+    parser.add_argument("--mute", action="store_true", help="Start without key sounds (M toggles sound)")
     output = parser.add_mutually_exclusive_group()
     parser.add_argument("--romaji", action="store_true",
                         help="Preview hiragana and request IME On before typing in a Japanese IME window")

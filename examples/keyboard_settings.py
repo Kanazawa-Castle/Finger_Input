@@ -80,7 +80,10 @@ class KeyboardSettings:
         self.decoder.reset()
         self.hands = self.decoder.hands
         self.draft = self.decoder.bindings(self.hands)
-        self.selected = CELLS[self.hands][0]
+        # Mirror both the group rows and finger columns, not the saved IDs.
+        cells = CELLS[self.hands]
+        self.display_cells = cells[::-1] if self.hands == DIAL else cells
+        self.selected = self.display_cells[0]
         self.targets = []
         self.editing = True
 
@@ -111,7 +114,7 @@ class KeyboardSettings:
         if key == 27:
             self.editing = False
         elif key == 9:
-            cells = CELLS[self.hands]
+            cells = self.display_cells
             self.selected = cells[(cells.index(self.selected) + 1) % len(cells)]
         elif key in (8, 10, 13, 32, 45):
             self.assign({8: "backspace", 10: "enter", 13: "enter", 32: "space", 45: None}[key])
@@ -155,8 +158,8 @@ class KeyboardSettings:
 
         title = MODE_NAMES[self.hands]
         if self.hands == DIAL:
-            names = LABELS[self.decoder.dial_fingers]
-            rows = [f"{i:02}   {name}" for i, name in enumerate(GROUPS, 1)]
+            names = LABELS[self.decoder.dial_fingers][::-1]
+            rows = [f"{i:02}   {name}" for i, name in enumerate(GROUPS, 1)][::-1]
             axis = "曲げる指 →" if JP else "Bend >"
         elif self.hands == 1:
             names = []
@@ -181,7 +184,7 @@ class KeyboardSettings:
         for i, name in enumerate(rows):
             label(26, 126 + 39*i, name)
             for j in range(len(names)):
-                code = CELLS[self.hands][len(names)*i+j]
+                code = self.display_cells[len(names)*i+j]
                 button(148 + step*j, 109 + 39*i, step-6, 34, self.draft.get(code, "—"),
                        "select", code, code == self.selected)
         label(26, 362, "2    割り当てるキーを選択" if JP else "2    Choose a key")
