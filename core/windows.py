@@ -9,6 +9,7 @@ from .input_controller import InputController
 class _Windows:
     def __init__(self, keyboard, mouse):
         self.keys = keyboard.Key
+        self.key_code = keyboard.KeyCode
         self.buttons = mouse.Button
         self.keyboard = keyboard.Controller()
         self.mouse = mouse.Controller()
@@ -24,7 +25,10 @@ class _Windows:
             device, operation = action.split("_")
             value, = args
             if device == "key":
-                key = value if len(value) == 1 else self.keys[value]
+                if value == "ime_on":
+                    key = self.key_code.from_vk(0x16)  # VK_IME_ON, never toggle an active IME off.
+                else:
+                    key = value if len(value) == 1 else self.keys[value]
                 getattr(self.keyboard, operation)(key)
             else:
                 getattr(self.mouse, operation)(self.buttons[value])
