@@ -1,11 +1,21 @@
 from threading import Event
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from examples.latest_frame import LatestFrame
 
 
 class LatestFrameTests(unittest.TestCase):
+    @patch("examples.latest_frame.monotonic_ns", side_effect=[0, 50_000_000, 100_000_000])
+    def test_capture_rate_includes_overwritten_frames(self, clock):
+        camera = Mock()
+        camera.read.side_effect = [(True, 1), (True, 2), (True, 3), OSError("done")]
+        stream = LatestFrame(camera)
+        self.assertIsNone(stream.capture_fps)
+        stream._capture()
+        self.assertEqual(stream.capture_fps, 20)
+        self.assertEqual(stream.dropped, 2)
+
     def test_only_newest_survives(self):
         blocked, finish = Event(), Event()
         frames = iter([1, 2, 3])

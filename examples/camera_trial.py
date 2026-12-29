@@ -37,12 +37,15 @@ class CameraTrial:
         self.handler = handler
         self.ready = False
 
-    def update(self, frame):
+    def dispatch(self, frame):
         self.ready = self.io.update(frame, camera_connected=True)
         if self.ready and self.handler is not None:
             self.handler(frame, self.io)
         # Bound memory even if a handler records a move on every frame.
         del self.log.events[:-20]
+
+    def update(self, frame):
+        self.dispatch(frame)
         label = "T I M R P" if self.mode == "keyboard" else "dx,dy"
         values = "   ".join(f"{side}: {describe(self.mode, hand)}"
                             for side, hand in (("L", frame.left), ("R", frame.right)))

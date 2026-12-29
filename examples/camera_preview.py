@@ -1,6 +1,7 @@
-"""Local camera preview. Mouse input is recorded unless --live is selected."""
+"""Local hand recognition. Mouse input is recorded unless --live is selected."""
 import argparse
 import hashlib
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from pathlib import Path
 from time import perf_counter
@@ -42,14 +43,12 @@ if not JP:
     FONT, SMALL = ImageFont.load_default(17), ImageFont.load_default(14)
 
 
+@lru_cache(maxsize=1)
 def _header():
     header = Image.new("RGB", (PANEL_WIDTH, 40), (21, 26, 32))
     ImageDraw.Draw(header).text((18, 6), "曲がっている指" if JP else "BENT FINGERS",
                                 font=FONT, fill="white")
     return cv2.cvtColor(np.asarray(header), cv2.COLOR_RGB2BGR)
-
-
-HEADER = _header()
 
 
 @lru_cache(maxsize=128)
@@ -126,10 +125,14 @@ def detector(device="auto"):
         return create("CPU")
 
 
-def detect(model, tracker, image, timestamp):
-    rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+def detect(model, tracker, image, timestamp, rgb_buffer=None, region=None):
+    rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB, dst=rgb_buffer)
     source = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
-    return tracker.convert(model.detect_for_video(source, timestamp), timestamp, mirrored=True)
+    result = model.detect_for_video(source, timestamp)
+    if region is not None:
+        _restore_landmarks(result.hand_landmarks, region)
+    size = region[3:] if region is not None else (image.shape[1], image.shape[0])
+    return tracker.convert(result, timestamp, mirrored=True, image_size=size)
 
 
 def render(image, frame, footer=()):
@@ -143,7 +146,7 @@ def render(image, frame, footer=()):
                     size, color, 1, cv2.LINE_AA)
 
     x = width + 18
-    canvas[:40, width:] = HEADER
+    canvas[:40, width:] = _header()
     text("Preview only   /   Q or Esc to exit", x, 54, size=0.42)
     for side, color, top in [("left", (203, 230, 68), 82), ("right", (80, 175, 255), 316)]:
         hand = getattr(frame, side)
@@ -186,18 +189,32 @@ def render(image, frame, footer=()):
 def _configure_capture(camera):
     width, height = cv2.CAP_PROP_FRAME_WIDTH, cv2.CAP_PROP_FRAME_HEIGHT
     original = (camera.get(width), camera.get(height))
-    if original[0] <= 1280 or original[1] < 720:
-        return
-    camera.set(width, 1280)
-    camera.set(height, 720)
-    # Some drivers silently select a nearby mode with a different aspect ratio.
-    if (camera.get(width), camera.get(height)) != (1280, 720):
-        camera.set(width, original[0])
-        camera.set(height, original[1])
+    if original[0] > 1280 and original[1] >= 720:
+        camera.set(width, 1280)
+        camera.set(height, 720)
+        # Some drivers silently select a nearby mode with a different aspect ratio.
+        if (camera.get(width), camera.get(height)) != (1280, 720):
+            camera.set(width, original[0])
+            camera.set(height, original[1])
+    # Negotiate after resolution changes, which can reset the frame interval.
+    fps = camera.get(cv2.CAP_PROP_FPS)
+    if fps < 29.9:
+        size = camera.get(width), camera.get(height)
+        camera.set(cv2.CAP_PROP_FPS, 30)
+        if (camera.get(width), camera.get(height)) != size:
+            if fps > 0:
+                camera.set(cv2.CAP_PROP_FPS, fps)
+            camera.set(width, size[0])
+            camera.set(height, size[1])
 
 
-def run(index, limit, trial=None, *, device="auto", live_mouse=None, settings=None):
+def run(index, limit, trial=None, *, device="auto", live_mouse=None, settings=None, mic=False,
+        far=None, follow=False, preview=True):
     tracker = HandTracker()
+    audio_session = nullcontext()
+    if mic:
+        from core.microphone import microphone
+        audio_session = microphone()
     with detector(device) as model:
         camera = cv2.VideoCapture(index, cv2.CAP_DSHOW)
         try:
@@ -206,37 +223,199 @@ def run(index, limit, trial=None, *, device="auto", live_mouse=None, settings=No
             if not camera.isOpened():
                 raise RuntimeError("Cannot open camera. Check Windows permissions or --camera 1.")
             _configure_capture(camera)
+            exposure = None
+            if camera.getBackendName() == "DSHOW" and 0 <= index < 100:
+                from .exposure import ExposureGuard
+                exposure = ExposureGuard(index)
         except BaseException:
             camera.release()
             raise
         session = settings.session(live_mouse or trial.io) if settings else nullcontext()
-        with LatestFrame(camera) as stream, session:
-            _preview(stream, model, tracker, limit, trial, live_mouse, settings)
+        with LatestFrame(camera, exposure) as stream, session, audio_session as audio:
+            _preview(stream, model, tracker, limit, trial, live_mouse, settings, audio, far, follow,
+                     preview=preview)
+        if isinstance(stream.capture_fps, float):
+            print(f"Camera FPS: {stream.capture_fps:.2f}")
 
 
-def _preview(stream, model, tracker, limit, trial, live_mouse, settings):
+def _far_region(image, zoom, x, y):
+    height, width = image.shape[:2]
+    side = max(1, round(min(height, width) / zoom))
+    left = min(width - side, max(0, round((1 - x) * width - side / 2)))
+    top = min(height - side, max(0, round(y * height - side / 2)))
+    return width - left - side, top, side, width, height
+
+
+def _far_crop(image, zoom, x, y):
+    """Fixed square in mirrored coordinates, cropped before any downsampling."""
+    x, y, side, width, _ = _far_region(image, zoom, x, y)
+    return image[y:y + side, width - x - side:width - x]
+
+
+def _restore_landmarks(hands, region):
+    """Map mirrored crop coordinates back before smoothing and computing motion."""
+    x, y, side, width, height = region
+    for hand in hands:
+        for point in hand:
+            point.x = (x + point.x * side) / width
+            point.y = (y + point.y * side) / height
+            point.z *= side / width
+
+
+class _Follow:
+    def __init__(self, far):
+        self.home = far
+        self.region = None
+        self.seen = None
+
+    def locate(self, image, previous, now):
+        home = _far_region(image, *self.home)
+        if self.region is None or self.region[2:] != home[2:]:
+            self.region = home
+            self.seen = None
+            return home
+        hand = previous.right or previous.left
+        if not hand or not hand.landmarks or now - previous.timestamp_ms > 400:
+            if self.seen is None or now - self.seen > 400:
+                self.region = home
+            return self.region
+        self.seen = previous.timestamp_ms
+        x, y, side, width, height = self.region
+
+        def move(origin, size, axis):
+            points = [point[axis] for point in hand.landmarks]
+            offset = (min(points) + max(points)) * size / 2 - origin - side / 2
+            if abs(offset) <= side * .10:
+                return origin
+            step = round(max(-side * .08, min(side * .08, offset)))
+            return max(0, min(size - side, origin + step))
+
+        self.region = move(x, width, 0), move(y, height, 1), side, width, height
+        return self.region
+
+
+def _prepare_image(image, buffer=None):
+    height, width = image.shape[:2]
+    if width <= 960:
+        return cv2.flip(image, 1)
+    resized = cv2.resize(image, (960, round(960 * height / width)), dst=buffer)
+    return cv2.flip(resized, 1, dst=resized)
+
+
+def _brighten_if_dark(image):
+    """Adjust the private preview buffer, never the camera's source frame."""
+    mean = image[::16, ::16].mean()
+    if 1 <= mean < 90:
+        cv2.convertScaleAbs(image, dst=image, alpha=min(4.0, 90 / mean))
+
+
+def _preview_key():
+    # Win32 can dispatch window events without sleeping. Capture paces the loop.
+    if cv2.currentUIFramework() == "WIN32":
+        return cv2.pollKey() & 255
+    return cv2.waitKey(1) & 255
+
+
+def _follow_preview(full, region, buffer):
+    """Build the overview only after dispatching input for the detected crop."""
+    x, y, side, width, height = region
+    image = _prepare_image(full, buffer)
+    _brighten_if_dark(image)
+    sy, sx = image.shape[0] / height, image.shape[1] / width
+    cv2.rectangle(image, (round(x*sx), round(y*sy)),
+                  (round((x+side)*sx)-1, round((y+side)*sy)-1), (80, 225, 255), 2)
+    return image
+
+
+class _Recognizer:
+    """One ordered VIDEO stream. Only the worker touches the tracker."""
+    def __init__(self, stream, model, tracker, far=None, follow=False):
+        self.stream = stream
+        self.model = model
+        self.tracker = tracker
+        self.far = far
+        self.follow = _Follow(far) if follow else None
+        self.crop_buffer = None
+        self.rgb = None
+
+    def next_frame(self, buffer):
+        """Synchronous preview for standalone callers."""
+        image, frame, captured, elapsed, region = self.recognize(buffer)
+        if region is not None:
+            image = _follow_preview(image, region, buffer)
+        return image, frame, captured, elapsed
+
+    def recognize(self, buffer):
+        timestamp, image = self.stream.take()
+        while timestamp <= self.tracker.previous.timestamp_ms:
+            timestamp, image = self.stream.take()
+        captured = perf_counter()
+        region = None
+        full = image
+        if self.follow:
+            region = self.follow.locate(full, self.tracker.previous, timestamp)
+            x, y, side, width, height = region
+            image = full[y:y + side, width - x - side:width - x]
+            if self.crop_buffer is None or self.crop_buffer.shape != image.shape:
+                self.crop_buffer = np.empty_like(image)
+            image = cv2.flip(image, 1, dst=self.crop_buffer)
+        elif self.far is not None:
+            image = _prepare_image(_far_crop(image, *self.far), buffer)
+        else:
+            image = _prepare_image(image, buffer)
+        _brighten_if_dark(image)
+        if self.rgb is None or self.rgb.shape != image.shape or self.rgb.dtype != image.dtype:
+            self.rgb = np.empty_like(image)
+        before = perf_counter()
+        if self.follow:
+            frame = detect(self.model, self.tracker, image, timestamp, self.rgb, region)
+        else:
+            frame = detect(self.model, self.tracker, image, timestamp, self.rgb)
+        elapsed = perf_counter() - before
+        return (full if self.follow else image), frame, captured, elapsed, region
+
+
+def _preview(stream, model, tracker, limit, trial, live_mouse, settings, audio=None, far=None,
+             follow=False, *, preview=True):
+    if audio is not None:
+        from dataclasses import replace
     lock = settings.cursor.lock if settings else nullcontext()
     count = seen = both = 0
     total = 0
     start = None
+    recognizer = _Recognizer(stream, model, tracker, far, follow)
+    # Capture already runs in LatestFrame. Without a window there is no drawing
+    # to overlap, so dispatch directly on the inference thread.
+    worker = (ThreadPoolExecutor(max_workers=1, thread_name_prefix="hand-recognition")
+              if preview else None)
+    spare = None
     try:
+        if worker:
+            pending = worker.submit(recognizer.recognize, None)
+        else:
+            print("LIVE MOUSE / F12: stop" if live_mouse is not None else
+                  "Recorder only / Ctrl+C: stop", flush=True)
         while True:
-            timestamp, image = stream.take()
+            if worker:
+                image, frame, captured, elapsed, region = pending.result()
+            else:
+                image, frame, captured, elapsed, region = recognizer.recognize(spare)
+                if not follow:
+                    spare = image
+            if audio is not None:
+                frame = replace(frame, audio=audio())
             if start is None:
-                start = perf_counter()
-            if timestamp <= tracker.previous.timestamp_ms:
-                continue
-            if image.shape[1] > 960:
-                image = cv2.resize(image, (960, round(960 * image.shape[0] / image.shape[1])))
-            image = cv2.flip(image, 1)
-            before = perf_counter()
-            frame = detect(model, tracker, image, timestamp)
-            total += perf_counter() - before
+                start = captured
+            total += elapsed
             count += 1
             seen += bool(frame.left or frame.right)
             both += bool(frame.left and frame.right)
             if live_mouse is not None and not live_mouse.state.running:
                 break
+            if worker and (not limit or count < limit):
+                # Never write into the displayed image. Follow mode keeps its
+                # overview buffer exclusively on the UI thread.
+                pending = worker.submit(recognizer.recognize, None if follow else spare)
             with lock:
                 ready = False
                 if settings and settings.editing:
@@ -244,20 +423,43 @@ def _preview(stream, model, tracker, limit, trial, live_mouse, settings):
                 elif live_mouse is not None:
                     ready = live_mouse.update(frame, camera_connected=True)
                     status = settings.handle(frame, live_mouse) if ready else "WAIT"
-                    footer = (f"LIVE MOUSE / {status} / Cursor {settings.speed:g}x / Scroll {settings.scroll_speed:g}x / F12: stop",
-                              "Peace: move / Index: left or drag / Middle: right / Both: scroll")
+                    if preview:
+                        footer = (f"LIVE MOUSE / {status} / Cursor {settings.speed:g}x / Scroll {settings.scroll_speed:g}x / F12: stop",
+                                  "Peace: move / Index: left or drag / Middle: right / Both: scroll")
+                elif trial:
+                    if preview:
+                        footer = trial.update(frame)
+                    else:
+                        trial.dispatch(frame)
+                    ready = trial.ready
                 else:
-                    footer = trial.update(frame) if trial else ()
-                    ready = trial.ready if trial else False
+                    footer = ()
                 if settings and not ready and not settings.editing:
                     settings.pause()
+            if not preview:
+                if limit and count >= limit:
+                    break
+                continue
+            if region is not None:
+                image = _follow_preview(image, region, spare)
+            spare = image
+            if audio is not None:
+                level = frame.audio
+                footer = (*footer, "MIC ON | no signal" if level is None else
+                          f"MIC ON | RMS {level.rms:.4f}")
+            if follow:
+                footer = (*footer, f"FOLLOW {far[0]:g}x | Start inside the yellow square")
+            elif far is not None:
+                if image.shape[0] != 540:
+                    image = cv2.resize(image, (540, 540))
+                footer = (*footer, f"FAR {far[0]:g}x | Keep entire hand inside the square")
             canvas = render(image, settings.preview(frame) if settings else frame, footer)
             if settings:
                 settings.draw(canvas, FONT, SMALL, JP)
             cv2.imshow(TITLE, canvas)
             if settings and count == 1:
                 cv2.setMouseCallback(TITLE, settings.mouse)
-            key = cv2.waitKey(1) & 255
+            key = _preview_key()
             if settings and settings.key(key):
                 key = -1
             if trial and not (settings and settings.editing) and key in (ord("t"), ord("T")):
@@ -268,9 +470,15 @@ def _preview(stream, model, tracker, limit, trial, live_mouse, settings):
             if cv2.getWindowProperty(TITLE, cv2.WND_PROP_VISIBLE) < 1:
                 break
     finally:
-        if settings:
-            settings.pause()
-        cv2.destroyAllWindows()
+        try:
+            if settings:
+                settings.pause()
+            if preview:
+                cv2.destroyAllWindows()
+        finally:
+            stream.stop()
+            if worker:
+                worker.shutdown(wait=True, cancel_futures=True)
         if count:
             print(f"FPS: {count / (perf_counter()-start):.1f}, "
                   f"detect: {1000*total/count:.1f} ms, dropped: {stream.dropped}")
@@ -280,7 +488,15 @@ def _preview(stream, model, tracker, limit, trial, live_mouse, settings):
 def main(mode=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", choices=("auto", "cpu", "gpu"), default="auto")
+    parser.add_argument("--mic", action="store_true", help="Enable microphone level (off by default)")
+    parser.add_argument("--far", nargs="?", type=float, const=2.0, metavar="ZOOM",
+                        help="Use a fixed square for distant hands (1 to 3, default 2)")
+    parser.add_argument("--center", type=float, nargs=2, metavar=("X", "Y"),
+                        help="Center of --far crop in mirrored preview coordinates (0 to 1)")
+    parser.add_argument("--follow", action="store_true", help="Follow the hand inside --far mode")
     if mode:
+        parser.add_argument("--preview", action=argparse.BooleanOptionalAction,
+                            help="Show camera and controls (on for tests, off for live input)")
         options = parser.add_mutually_exclusive_group()
         options.add_argument("--handler", help="Trusted local module:function accepting (frame, io)")
         if mode == "mouse":
@@ -291,6 +507,16 @@ def main(mode=None):
     parser.add_argument("--camera", type=int, default=0)
     parser.add_argument("--frames", type=int, default=0, help="Stop after N frames (0: unlimited)")
     args = parser.parse_args()
+    if args.follow and args.far is None:
+        parser.error("--follow requires --far")
+    if args.center and args.far is None:
+        parser.error("--center requires --far")
+    if args.far is not None and not 1 <= args.far <= 3:
+        parser.error("--far must be between 1 and 3")
+    if args.center and not all(0 <= value <= 1 for value in args.center):
+        parser.error("--center coordinates must be between 0 and 1")
+    far = (args.far, *(args.center or (0.5, 0.5))) if args.far is not None else None
+    capture = dict(device=args.device, mic=args.mic, far=far, follow=args.follow)
     if mode == "mouse" and args.sensitivity is not None:
         if not 0.1 <= args.sensitivity <= 10:
             parser.error("--sensitivity must be between 0.1 and 10")
@@ -298,19 +524,21 @@ def main(mode=None):
             parser.error("--sensitivity requires the built-in mouse handler")
     try:
         if mode is None:
-            run(args.camera, args.frames, device=args.device)
+            run(args.camera, args.frames, **capture)
             return
+        live = mode == "mouse" and args.live
+        capture["preview"] = not live if args.preview is None else args.preview
         settings = None
         if mode == "mouse" and args.handler in (None, "mouse.handler:handle_mouse"):
             from .mouse_settings import MouseSettings
 
             settings = MouseSettings(args.sensitivity)
-        if mode == "mouse" and args.live:
+        if live:
             from core.windows import windows_input
 
             with windows_input() as io:
                 io.set_mode("mouse")
-                run(args.camera, args.frames, live_mouse=io, settings=settings, device=args.device)
+                run(args.camera, args.frames, live_mouse=io, settings=settings, **capture)
             return
         if settings:
             handler = settings.handle
@@ -318,8 +546,10 @@ def main(mode=None):
             handler = load_handler(args.handler) if args.handler else None
         trial = CameraTrial(mode, handler)
         with trial.io:
-            run(args.camera, args.frames, trial, settings=settings, device=args.device)
+            run(args.camera, args.frames, trial, settings=settings, **capture)
         print("Recent recorded actions:", trial.log.events)
+    except KeyboardInterrupt:
+        return
     except (RuntimeError, OSError, cv2.error) as error:
         raise SystemExit(str(error)) from error
 
