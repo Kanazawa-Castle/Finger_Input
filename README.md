@@ -145,6 +145,8 @@ py -3.13 -m venv .venv
 
 まずは Recorder で動作を確認します。画面下の Last recorded に移動やボタン解放が表示されます。
 静止中も最後の記録が残ります。
+プレビュー右下には、右手の操作一覧が表示されます。赤い点は曲げる指、青い点は親指と合わせる指を示し、認識中の操作は黄色で強調されます。
+実際にマウスを操作しながら一覧を見る場合は `--live --preview` を指定してください。
 
 ```powershell
 .\.venv\Scripts\python.exe -m examples.mouse_camera --handler mouse.handler:handle_mouse

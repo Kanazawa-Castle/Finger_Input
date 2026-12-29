@@ -424,8 +424,8 @@ def _preview(stream, model, tracker, limit, trial, live_mouse, settings, audio=N
                     ready = live_mouse.update(frame, camera_connected=True)
                     status = settings.handle(frame, live_mouse) if ready else "WAIT"
                     if preview:
-                        footer = (f"LIVE MOUSE / {status} / Cursor {settings.speed:g}x / Scroll {settings.scroll_speed:g}x / F12: stop",
-                                  "Peace: move / Index: left or drag / Middle: right / Both: scroll")
+                        footer = (f"LIVE MOUSE / {status} / F12: stop",
+                                  f"Cursor {settings.speed:g}x / Scroll {settings.scroll_speed:g}x")
                 elif trial:
                     if preview:
                         footer = trial.update(frame)
@@ -453,9 +453,13 @@ def _preview(stream, model, tracker, limit, trial, live_mouse, settings, audio=N
                 if image.shape[0] != 540:
                     image = cv2.resize(image, (540, 540))
                 footer = (*footer, f"FAR {far[0]:g}x | Keep entire hand inside the square")
-            canvas = render(image, settings.preview(frame) if settings else frame, footer)
             if settings:
+                from .mouse_display import add_footer
+                canvas = render(image, settings.preview(frame))
                 settings.draw(canvas, FONT, SMALL, JP)
+                canvas = add_footer(canvas, footer, settings.status, frame.right)
+            else:
+                canvas = render(image, frame, footer)
             cv2.imshow(TITLE, canvas)
             if settings and count == 1:
                 cv2.setMouseCallback(TITLE, settings.mouse)

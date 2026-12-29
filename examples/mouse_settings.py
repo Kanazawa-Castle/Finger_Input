@@ -59,6 +59,7 @@ class MouseSettings:
         self.error = False
         self.offset = 0
         self.cursor = None
+        self.status = "WAIT"
 
     @contextmanager
     def session(self, io):
@@ -71,6 +72,7 @@ class MouseSettings:
                 self.cursor = None
 
     def pause(self):
+        self.status = "WAIT"
         if self.cursor:
             with self.cursor.lock:
                 self.cursor.cancel()
@@ -86,6 +88,7 @@ class MouseSettings:
                               fine_speed=self.fine_speed)
         if self.cursor and status not in ("MOVE", "DRAG"):
             self.cursor.cancel()
+        self.status = status
         return status
 
     def open(self):
