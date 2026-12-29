@@ -11,6 +11,10 @@ GAIN_X = 1920
 GAIN_Y = 1080
 DEFAULT_ACCELERATION = 0.5
 DEFAULT_STABILIZATION = 0.4
+DEFAULT_FINE_SPEED = 0.4
+PINCH_LOCK_DISTANCE = 0.60  # in palm widths
+DRAG_DELAY_MS = 140
+DRAG_THRESHOLD = 0.015
 TRANSITION_MS = 500
 CONTACT_WAIT_MS = 60
 SCROLL_STEP = 0.025
@@ -28,6 +32,8 @@ class _Motion:
     pending: str | None = None
     residual: tuple[float, float] = (0, 0)
     fractions: tuple[float, float] = (0, 0)
+    pinch_ms: int = 0
+    right_clicked: bool = False
 
 
 _states = WeakKeyDictionary()
@@ -66,7 +72,8 @@ def pause_mouse(io):
 def handle_mouse(frame: HandFrame, io: InputController, *, sensitivity: float = 1.0,
                  scroll_sensitivity: float = 1.0, cursor=None,
                  acceleration: float = DEFAULT_ACCELERATION,
-                 stabilization: float = DEFAULT_STABILIZATION) -> str:
+                 stabilization: float = DEFAULT_STABILIZATION,
+                 fine_speed: float = DEFAULT_FINE_SPEED) -> str:
     """Called once per accepted frame, after the caller's io.update()."""
     previous = _states.get(io)
     hand = frame.right
@@ -110,6 +117,10 @@ def handle_mouse(frame: HandFrame, io: InputController, *, sensitivity: float = 
     if previous and previous.scroll is not None:
         # Lifting either finger must not trigger a click.
         return "WAIT"
+    if previous and previous.right_clicked:
+        if right is True:
+            _states[io] = _Motion(frame.frame_id, now, now, moving=False, right_clicked=True)
+        return "WAIT"
     if previous and previous.pending:
         button = previous.pending
         if left is False and right is False:
@@ -118,16 +129,13 @@ def handle_mouse(frame: HandFrame, io: InputController, *, sensitivity: float = 
         if (left, right) != (button == "left", button == "right"):
             return "WAIT"
         if now - previous.peace_ms < CONTACT_WAIT_MS:
-            delta = hand.movement_delta
-            if delta and all(map(isfinite, delta)):
-                x, y = previous.distance
-                previous.distance = x + delta[0], y + delta[1]
             previous.frame_id = frame.frame_id
             previous.timestamp_ms = now
             _states[io] = previous
             return "HOLD"
         if button == "right":
             io.mouse_click("right")
+            _states[io] = _Motion(frame.frame_id, now, now, moving=False, right_clicked=True)
             return "RIGHT CLICK"
         if not io.mouse_press("left"):
             return "WAIT"
@@ -135,12 +143,15 @@ def handle_mouse(frame: HandFrame, io: InputController, *, sensitivity: float = 
         previous.pending = None
     if previous and previous.dragging:
         if left is not True or right is not False:
-            if cursor and left is False and right is False:
+            if cursor and previous.moving and left is False and right is False:
                 cursor.tick(finish=True)
             io.mouse_release("left")
             return "DROP" if previous.moving else "LEFT CLICK"
-        state = _Motion(frame.frame_id, now, now, moving=previous.moving, dragging=True)
+        state = _Motion(frame.frame_id, now, now, moving=previous.moving, dragging=True,
+                        pinch_ms=previous.pinch_ms)
         _states[io] = state
+        if now - state.pinch_ms < DRAG_DELAY_MS:
+            return "HOLD"
         delta = hand.movement_delta
         if delta is None or not all(map(isfinite, delta)):
             return "HOLD"
@@ -148,16 +159,18 @@ def handle_mouse(frame: HandFrame, io: InputController, *, sensitivity: float = 
             # Ignore small pinch jitter until the hand deliberately moves.
             x, y = previous.distance
             state.distance = delta = (x + delta[0], y + delta[1])
-            if hypot(*delta) < 0.008:
+            if hypot(*delta) < DRAG_THRESHOLD:
                 return "HOLD"
             state.moving = True
-        _move(delta, io, sensitivity, previous, state, cursor, acceleration, stabilization)
+        _move(delta, io, sensitivity, previous, state, cursor, acceleration, stabilization, fine_speed)
         return "DRAG"
     if left is True or right is True:
+        if cursor:
+            cursor.cancel()
         # Allow the other finger to join before committing to a single button.
         if previous and left is not None and right is not None:
             _states[io] = _Motion(frame.frame_id, now, now, moving=False,
-                                  pending="left" if left else "right")
+                                  pending="left" if left else "right", pinch_ms=now)
             return "HOLD"
         return "WAIT"
 
@@ -169,12 +182,21 @@ def handle_mouse(frame: HandFrame, io: InputController, *, sensitivity: float = 
         return "WAIT"
     state = _Motion(frame.frame_id, now, now if confirmed else previous.peace_ms)
     _states[io] = state
+    distances = hand.contact_distances or {}
+    if any(distances.get(pair, float("inf")) <= PINCH_LOCK_DISTANCE
+           for pair in ("thumb_index", "thumb_middle")):
+        # Freeze at the displayed position, not the interpolation target.
+        if cursor:
+            cursor.cancel()
+        state.moving = False
+        return "LOCK"
     if not confirmed:
         # Fingers may bend before they touch. Stop motion but allow the pinch.
         state.moving = False
         return "WAIT"
     if previous and previous.moving and hand.movement_delta is not None:
-        _move(hand.movement_delta, io, sensitivity, previous, state, cursor, acceleration, stabilization)
+        _move(hand.movement_delta, io, sensitivity, previous, state, cursor, acceleration, stabilization,
+              fine_speed)
     return "MOVE"
 
 
@@ -188,7 +210,7 @@ def _axis(delta, residual, radius):
     return total - retained, retained
 
 
-def _move(delta, io, sensitivity, previous, state, cursor, acceleration, stabilization):
+def _move(delta, io, sensitivity, previous, state, cursor, acceleration, stabilization, fine_speed):
     dx, dy = delta
     if not (isfinite(dx) and isfinite(dy)):
         return
@@ -197,6 +219,9 @@ def _move(delta, io, sensitivity, previous, state, cursor, acceleration, stabili
     speed = hypot(dx, dy) * 1000 / dt
     t = max(0.0, min(1.0, (speed - 0.15) / 1.05))
     gain = sensitivity * (1 + acceleration * t * t * (3 - 2 * t))
+    # Blend fine control into normal speed before acceleration starts.
+    blend = max(0.0, min(1.0, (speed - 0.04) / 0.08))
+    gain *= fine_speed + (1 - fine_speed) * blend * blend * (3 - 2 * blend)
     radius = stabilization * 0.0025
     dx, rx = _axis(dx, previous.residual[0], radius)
     dy, ry = _axis(dy, previous.residual[1], radius)
