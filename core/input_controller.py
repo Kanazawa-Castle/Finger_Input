@@ -116,7 +116,7 @@ class InputController:
     def _press(self, device, value):
         if device == "key":
             if value not in {"ctrl", "shift", "alt", "enter", "space", "backspace",
-                             "tab", "esc", "left", "right", "up", "down", "delete"} and not (
+                             "tab", "esc", "left", "right", "up", "down", "delete", "ime_on"} and not (
                 len(value) == 1 and value.isascii() and value.isalnum() and value == value.lower()
             ):
                 raise ValueError("Unsupported key")
