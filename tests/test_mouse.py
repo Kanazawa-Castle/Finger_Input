@@ -115,6 +115,56 @@ class MouseGestures(unittest.TestCase):
         self.contact(False, True, step_ms=501)
         self.assertEqual(self.trial.log.events, [])
 
+    def test_tap_and_four_second_hold_do_not_drag(self):
+        actions = []
+        handler = self.trial.handler
+        self.trial.handler = lambda frame, io: actions.append(handler(frame, io))
+        for frames in (2, 120):
+            with self.subTest(frames=frames):
+                self.trial.log.events.clear()
+                self.point(0.5, 0.5)
+                self.point(0.5, 0.5)
+                actions.clear()
+                for i in range(frames):
+                    # Pinch motion, then alternating jitter with a small tracking drift.
+                    dx = 0.004 if i < 4 else 0.0002 + (-1)**i * 0.0005
+                    self.contact(True, False, (dx, 0), step_ms=34)
+                self.contact(False, False, (-0.02, 0))
+                self.assertEqual(actions, ["HOLD"] * frames + ["LEFT CLICK"])
+                self.assertEqual(self.trial.log.events, [
+                    ("mouse_press", "left"), ("mouse_release", "left")])
+
+    def test_drag_after_long_hold_uses_only_recent_motion(self):
+        self.pose(True, True)
+        self.pose(True, True)
+        self.contact(True, False)
+        self.contact(True, False, (0.009, 0), step_ms=150)
+        for _ in range(12):
+            self.contact(True, False)
+        with self.assertLogs("mouse.handler", level="DEBUG") as trace:
+            self.contact(True, False, (0.008, 0))
+            self.assertEqual(self.trial.log.events, [("mouse_press", "left")])
+            self.contact(True, False, (0.008, 0))
+        self.assertIn("window_distance=0.00800", trace.output[0])
+        self.assertIn("window_distance=0.01600", trace.output[1])
+        self.contact(False, False)
+        self.assertEqual(self.trial.log.events, [
+            ("mouse_press", "left"), ("mouse_move", 31, 0), ("mouse_release", "left")])
+
+    def test_drag_window_uses_time_not_frame_count(self):
+        for interval in (16, 34, 100):
+            with self.subTest(interval=interval):
+                self.trial.log.events.clear()
+                self.point(0.5, 0.5)
+                self.point(0.5, 0.5)
+                self.contact(True, False)
+                self.contact(True, False, step_ms=150)
+                for _ in range(1000 // interval):
+                    self.contact(True, False, (0, 0.00004 * interval), step_ms=interval)
+                self.contact(False, False)
+                self.assertEqual(self.trial.log.events, [
+                    ("mouse_press", "left"), ("mouse_release", "left")])
+
     def test_drag_and_drop(self):
         self.pose(True, True)
         self.pose(True, True)
