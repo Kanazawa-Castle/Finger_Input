@@ -14,8 +14,16 @@ python -m unittest discover -s tests -v
 
 - B は examples/keyboard_example.py を参考に左右の fingers を読み、判定結果に応じて io.key_* を呼ぶ。必要な手や指が不明なら押下継続を避け、io.release_all() で解放する。
 - C は examples/mouse_example.py を参考に palm_position と movement_delta を読み、画面用の整数に変換後に io.mouse_* を呼ぶ。delta が None なら移動しない。
-- 上記のサンプルのキーと移動量は API 確認用の固定値。B のカメラ入力には[片手・両手・左手ダイヤル](keyboard-layout.md)を使う。
+- 上記のサンプルのキーと移動量は API 確認用の固定値。B のカメラ入力には[片手と左手ダイヤル](keyboard-layout.md)を使う。
 - 統合時は A が一つの io とフレームを管理する。毎回 io.update(frame) を一度呼び、True の場合だけ該当モードの担当処理へ渡す。消失時にも空のフレームを渡す。
+
+### 統合版の入力経路
+
+`python -m examples.integrated` では `examples.camera_preview` のカメラ取得・認識ループを共有し、`IntegratedInput.process` が待機中も各フレームを1回だけ `io.update` に渡す。0 は `standby`、1（左手二進数）と2（左手ダイヤル）は `combined`。右手は常にマウス用で、同一フレームに文字とクリックを確定できる。画面なしの実入力では F6・F7・F8 を使う。キーボードには座標の基準画像の縦横比（幅 / 高さ）を渡す。追尾中は元画像の比率を使う。
+
+**統合版の入力許可**　片手の出入りでもう一方の操作が途切れるのを防ぐため、`combined` では `io.update` が左右の追跡を個別に判定する。少なくとも一方が有効なときに True を返す。左手を見失った場合や再検出直後はキーを解放してキーボード操作を拒否し、右手ならマウスボタンを解放してマウス操作を拒否する。重複・古いフレーム、切断、緊急停止では両方を停止する。単独モードの入力許可条件は変わらない。
+
+切り替え時はカーソルのロック内で `MouseSettings.pause()` を呼び、待機モードに戻してから `KeyboardDecoder.reset()` で未確定の候補を破棄する。カメラ、HandTracker、フレーム番号、取得時刻は継続する。B・C の単独版と共通 API の呼び出し規約は維持する。
 
 ## 担当別のコード例
 
@@ -32,25 +40,23 @@ python -m unittest discover -s tests -v
 
 ### B さん向け：左右の指を読む
 
-以下は両手のフィールドを読む API の例。実際の `examples.keyboard_camera` は `core.keyboard.KeyboardDecoder(hands=1)` が既定。プレビューの 1・2 はその整数を `set_hands` に渡し、3 は `set_hands("dial")` を呼ぶ。切り替え時は未確定の候補と動作履歴を消す。追跡リセット時も選択した配列を維持する。共通の操作モードは `keyboard` のまま。
+以下は両手のフィールドを読む API の例。実際の `examples.keyboard_camera` は `core.keyboard.KeyboardDecoder(hands=1)` が既定。プレビューの 1 は `set_hands(1)` を呼び、2 は `set_hands("dial")` を呼ぶ。切り替え時は未確定の候補と動作履歴を消す。追跡リセット時も選択した配列を維持する。共通の操作モードは `keyboard` のまま。
 
 画像の縦横比による判定のずれを防ぐため、カメラ側で `decoder.process(frame, io, aspect=width / height)` と指定する。引数は省略可能で既定値は 1.0。全配列で `landmarks` と該当指の `finger_angles` があれば、関節角度で不明な指を指先の伸びで補い、関節が伸びたまま掌側に倒した親指も曲げとして扱う。プレビューには判定に使った `decoder.recognized_frame` を使える。元のフレームを変更せず、共通の認識処理やマウスの判定に影響を与えない。
 
 [左手ダイヤル](keyboard-dial.md)は左手の `landmarks[0]`、`landmarks[9]` と `fingers` を使う。`set_dial_fingers(3)` は親指と薬指を無視し、既定の `set_dial_fingers(5)` は5指を判定する。配列のキーはグループと列の文字列の組（例として `("03", "1")` は既定で a）。既存の設定ファイルに dial がなければダイヤルだけ初期値を使う。
 
-1・2は開始ポーズを省き、最初の READY フレームから文字候補を受け付ける。`arm_ms` は1・2で常に0、ダイヤルの正面設定では既定200ミリ秒。ダイヤルの確定時間は `dial_hold_ms`（既定90、範囲70〜300）で指定し、`adjust_dial_hold(change_ms)` で範囲内に調整できる。調整時には未確定の候補を破棄する。片手・両手の確定時間は引き続き `debounce_ms`（既定160）を使う。`adjust_hold(change_ms)` は片手・両手では共通の確定時間を80〜400ミリ秒、ダイヤルでは専用の確定時間を70〜300ミリ秒に調整する。各モードで最大100ミリ秒の一時的な指の不明を許容し、再判定を待って確定する。
+片手は開始ポーズを省き、最初の READY フレームから文字候補を受け付ける。`arm_ms` は片手で常に0、ダイヤルの正面設定では既定200ミリ秒。ダイヤルの確定時間は `dial_hold_ms`（既定90、範囲70〜300）で指定し、`adjust_dial_hold(change_ms)` で範囲内に調整できる。調整時には未確定の候補を破棄する。片手の確定時間は引き続き `debounce_ms`（既定160）を使う。`adjust_hold(change_ms)` は片手では確定時間を80〜400ミリ秒、ダイヤルでは専用の確定時間を70〜300ミリ秒に調整する。各モードで最大100ミリ秒の一時的な指の不明を許容し、再判定を待って確定する。
 
 `decoder.bindings(hands)` は選択した配列のコピーを返す。`decoder.set_layout(hands, keys)` でそのモードの割り当て全体を置き換える。キーは `core.keyboard.CELLS[hands]` の組、値は `ASSIGNABLE` の入力名で、省略したマスは未割り当てになる。組み込みプレビューが設定を読み込み、単独で生成したデコーダーは従来どおり初期配列を使う。変更はインスタンス内に限定し、既存のハンドラーや共通 API の呼び出し方を維持する。
 
 片手の `binary_value(frame)` は左手の曲げた親指から順に1・2・4・8・16を足す。必要な手や指が不明なら None。手の高さは使わない。割り当ては `("binary", "00001")` から `("binary", "11101")` まで。1の初期値では c・f・j・l・q・v・x を未割り当てにし、ほかの文字の手形を維持する。開いた手（0）で同じ文字の再入力を許可し、30・31は文字にしない。
 
-**互換性**　両手は左手で行、右手で列を選ぶ6×6に統一した。2のキーは左右の手形の組（例 `("00001", "01100")` が f）。全行・全列に共通の親指は判定から外した。保存用の先頭ビットは従来どおり0で、既存の割り当てを維持する。従来の英字26文字の位置を保ち、空きマスに日本語の変換・編集用の Space、Backspace、Enter を加えた。モード4・5・6は廃止し、`set_hands` と `set_layout` は 1・2・`"dial"` だけを受け付ける。両手二進数の廃止に伴い `binary_value` の第2引数も廃止した。
+**互換性**　右手をマウス専用にするため、両手の6×6配列を廃止した。統合版の `--start 2` と両プレビューの 2 は左手ダイヤルを選ぶ。従来の `--start 3` と単独版の `--hands 2` は無効。単独版は `--dial` で起動する。`set_hands` と `set_layout` は 1 と `"dial"` のみを受け付ける。以前の設定から片手とダイヤルのカスタマイズを引き継ぎ、保存時はこの2配列だけを version 5 で書き出す。旧版は version 5 を読めない。
 
-設定ファイルは version 1 の2、version 2 の5、version 3 の2から6×6配列を引き継ぐ。初期英字配列のままなら編集キーを追加し、変更済みなら保持する。version 2 以降の片手のカスタマイズと既存のダイヤルも引き継ぐ。保存時は現行の3配列だけを version 4 で書き出す。以前のプレビューは version 4 を読めない。
+統合版は `KeyboardDecoder(left_only=True)` を使い、右手を含む元のフレームでマウスを処理する。単独版は既定の `left_only=False` で、ダイヤルを選んだときだけ `io.update` の前にフレームのコピーから右手を除く。グループ01〜05の中心角は順に +40°、+20°、0°、−20°、−40°。画面の右端が01で、各グループの列1も右端に置く。設定画面は上から05〜01、左から列5〜1の順に表示する。保存済みの指と文字の対応を維持するため、設定ファイルの `dial` と25マスの保存順は変わらない。
 
-マウスとの競合を避けるため、ダイヤルの操作を左手に移した。組み込みのプレビューではダイヤルのときだけ `io.update` の前にフレームのコピーから右手を除く。右手の出入りで入力が途切れず、共通の追跡・入力許可条件やマウス側のデータは変更しない。グループ01〜05の中心角は順に +40°、+20°、0°、−20°、−40°。画面の右端が01で、各グループの列1も右端に置く。設定画面は上から05〜01、左から列5〜1の順に表示する。保存済みの指と文字の対応を維持するため、設定ファイルの `dial` と25マスの保存順は変わらない。
-
-振り下ろしは片手・両手で右手、ダイヤルで左手を使い、通常のキー判定より優先する。握りと再開の両方で親指を無視する。他の4指のうち3本以上が曲がり、残りが伸びていないときに握りと判定する。操作する手の `movement_delta` と手首から中指の付け根までの長さを縦横比で補正し、握ったまま速い下降を2回以上検出してから停止した場合だけ1回送る。動作中の文字候補を破棄し、再度の振り下ろしには同じ手を開く。共通の `HandFrame` に変更はない。
+振り下ろしは統合版では左手、単独版では片手配列のときだけ右手を使い、通常のキー判定より優先する。握りと再開の両方で親指を無視する。他の4指のうち3本以上が曲がり、残りが伸びていないときに握りと判定する。操作する手の `movement_delta` と手首から中指の付け根までの長さを縦横比で補正し、握ったまま速い下降を2回以上検出してから停止した場合だけ1回送る。動作中の文字候補を破棄し、再度の振り下ろしには同じ手を開く。共通の `HandFrame` に変更はない。
 
 `examples.keyboard_camera --live` は従来の `examples.keyboard_live` と同じ Windows 出力を使う。プレビュー自身が前面の間は送信を止めて候補を消し、ショートカットの誤作動を防ぐ。`decoder.process(frame, None, aspect=...)` なら出力せずダイヤルの正面設定と角度表示を更新できる。フォーカス変更時は `reset(keep_center=True)` で正面だけを維持する。通常起動は Recorder を使い、`--handler` と `--live` は併用できない。
 
@@ -164,7 +170,7 @@ core.hand_state のデータ型と以下の公開名を認識エンジン差し�
 ||stable_duration_ms|int?|同じ形の継続時間 ms|
 ||tracking_reset|bool?|初検出・再検出・追跡切断時は True、継続時は False|
 |FingerState|thumb, index, middle, ring, pinky|bool?|親指から小指の順。True は伸び、False は曲げ、None は不明。is True / is False で判定|
-|SystemState|mode|Literal["standby", "keyboard", "mouse"]|現在の操作モード。初期値 standby|
+|SystemState|mode|Literal["standby", "keyboard", "mouse", "combined"]|現在の操作モード。初期値 standby|
 ||running|bool|セッション稼働中。初期値 True、終了・緊急停止で False|
 ||emergency_stopped|bool|緊急停止済み。初期値 False|
 ||camera_connected|bool?|接続 True、切断 False、仮データ・不明 None|
@@ -294,7 +300,7 @@ core.input_controller の Recorder() を作り、with InputController(log) as io
 |呼び出し|戻り値・動作|
 |---|---|
 |set_mode(mode: Mode)|bool。変更時に全解放。停止済みなら False。不正なモードは ValueError|
-|update(frame: HandFrame, *, camera_connected: bool? = None)|bool。入力可能なら True。手なし、片方でも消失、追跡リセット、切断時は全解放してそのフレームを禁止|
+|update(frame: HandFrame, *, camera_connected: bool? = None)|bool。入力可能なら True。手なし・切断時は全解放。消失・追跡リセットは combined のときのみ該当側を停止し、単独版では全解放|
 |key_press(key: str), key_release(key: str)|bool。押下を維持、指定キーを解放|
 |key_tap(key: str), key_combo(keys: list[str])|bool。単発、または順に押し逆順に解放。既に保持中のキーを維持|
 |mouse_move(dx: int, dy: int), mouse_move_to(x: int, y: int)|bool。相対移動、絶対移動。Windows 画面座標 px、右・下が正|
@@ -308,7 +314,7 @@ core.input_controller の Recorder() を作り、with InputController(log) as io
 ### フレームの順序と再接続
 
 - 同じ io では frame_id と timestamp_ms をともに非負で厳密に増加させる。片方でも前回以下なら全解放し、次の有効な update まで操作を拒否する。待機・消失・追跡リセット・切断中も順序を記録し、モード変更では履歴を消さない。再接続時も A が番号と時計を継続する。
-- カメラ使用時は最初から camera_connected=True を渡す。切断通知 False は重複フレームでも有効。None は前回の接続状態を維持し、切断後は新しいフレームと明示的な True が揃うまで再開しない。切断中に渡したフレームへの True の付け直しも不可。追跡リセット時は従来どおりその回の入力を見送る。
+- カメラ使用時は最初から camera_connected=True を渡す。切断通知 False は重複フレームでも有効。None は前回の接続状態を維持し、切断後は新しいフレームと明示的な True が揃うまで再開しない。切断中に渡したフレームへの True の付け直しも不可。追跡リセットした手はその回の入力に使わない。
 - Windows 実入力のカメラ使用時は取得時点の time.monotonic_ns() // 1_000_000 を timestamp_ms に使う。番号が新しくても切断通知以前の取得、未来時刻、取得から500 ms超のフレームを拒否する。500 ms は処理遅延の実測前の暫定上限。記録用でも InputController(log, clock_ms=ミリ秒を返す関数) で同じ検証ができる。仮データは従来どおり接続引数を省略し、仮時刻の順序のみを検証する。
 
 取得自体が止まる場合は呼び出し元が例外処理で with を抜けるか emergency_stop() を呼ぶ。時刻判定は update 時のみ行う。通常終了・例外終了では with を抜ける際に解放する。プロセス強制終了、フリーズ、OS が入力を拒否した場合は解放を保証できない。

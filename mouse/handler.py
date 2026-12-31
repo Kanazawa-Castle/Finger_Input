@@ -1,5 +1,7 @@
 """Right-hand peace movement and thumb contact clicks."""
-from dataclasses import dataclass, fields, replace
+import logging
+from collections import deque
+from dataclasses import dataclass, field, fields, replace
 from math import hypot, isfinite
 from weakref import WeakKeyDictionary
 
@@ -15,6 +17,7 @@ DEFAULT_FINE_SPEED = 0.4
 PINCH_LOCK_DISTANCE = 0.60  # in palm widths
 DRAG_DELAY_MS = 140
 DRAG_THRESHOLD = 0.015
+DRAG_WINDOW_MS = 300
 TRANSITION_MS = 500
 CONTACT_WAIT_MS = 60
 SCROLL_STEP = 0.025
@@ -27,7 +30,7 @@ class _Motion:
     peace_ms: int
     moving: bool = True
     dragging: bool = False
-    distance: tuple[float, float] = (0, 0)
+    drag_samples: deque[tuple[int, float, float]] = field(default_factory=deque)
     scroll: float | None = None
     pending: str | None = None
     residual: tuple[float, float] = (0, 0)
@@ -38,6 +41,22 @@ class _Motion:
 
 _states = WeakKeyDictionary()
 _finger_history = WeakKeyDictionary()
+_log = logging.getLogger(__name__)
+
+
+def _drag_start(previous, state, delta):
+    # A small tracking bias must not accumulate for the entire pinch.
+    samples = state.drag_samples = previous.drag_samples
+    now = state.timestamp_ms
+    while samples and now - samples[0][0] >= DRAG_WINDOW_MS:
+        samples.popleft()
+    samples.append((now, *delta))
+    dx = sum(x for _, x, _ in samples)
+    dy = sum(y for _, _, y in samples)
+    distance = hypot(dx, dy)
+    _log.debug("pinch_ms=%d dx=%.5f dy=%.5f window_distance=%.5f threshold=%.5f",
+               now - state.pinch_ms, *delta, distance, DRAG_THRESHOLD)
+    return (dx, dy) if distance >= DRAG_THRESHOLD else None
 
 
 def _remember_fingers(io: InputController, frame: HandFrame) -> FingerState:
@@ -156,12 +175,11 @@ def handle_mouse(frame: HandFrame, io: InputController, *, sensitivity: float = 
         if delta is None or not all(map(isfinite, delta)):
             return "HOLD"
         if not previous.moving:
-            # Ignore small pinch jitter until the hand deliberately moves.
-            x, y = previous.distance
-            state.distance = delta = (x + delta[0], y + delta[1])
-            if hypot(*delta) < DRAG_THRESHOLD:
+            delta = _drag_start(previous, state, delta)
+            if delta is None:
                 return "HOLD"
             state.moving = True
+            state.drag_samples.clear()
         _move(delta, io, sensitivity, previous, state, cursor, acceleration, stabilization, fine_speed)
         return "DRAG"
     if left is True or right is True:

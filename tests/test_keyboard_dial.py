@@ -159,6 +159,36 @@ class TestLeftDial(unittest.TestCase):
         self.assertEqual(self.feed(40, SINGLE[1], 1), "z")
         self.assertEqual(self.log.events, [("key_press", "z"), ("key_release", "z")])
 
+    def test_turn_during_bend_at_different_camera_rates(self):
+        for fps in (15, 20, 30, 60):
+            with self.subTest(fps=fps):
+                self.decoder.reset()
+                self.log.events.clear()
+                self.arm()
+                step = round(1000 / fps)
+                for angle in (0, 9, 20):
+                    self.assertIsNone(self.feed(angle, SINGLE[1], step))
+                self.assertEqual(self.decoder.candidate_key, "s")
+                for _ in range(10):
+                    self.feed(20, SINGLE[1], step)
+                self.assertEqual(self.log.events, [("key_press", "s"), ("key_release", "s")])
+
+    def test_fast_change_after_one_open_frame(self):
+        self.arm()
+        self.tap(0, SINGLE[1], "i")
+        for opened, delay, pose, key in ((OPEN, 16, SINGLE[2], "u"), ("?1111", 33, SINGLE[1], "i")):
+            self.feed(0, opened, delay)
+            self.assertIsNone(self.feed(0, pose, delay))
+            self.assertIsNone(self.feed(0, pose, 89))
+            self.assertEqual(self.feed(0, pose, 1), key)
+
+    def test_obscured_pressed_finger_cannot_release_key(self):
+        self.arm()
+        self.tap(0, SINGLE[1], "i")
+        for bits in ("1?111", "1?111", SINGLE[1], SINGLE[1]):
+            self.assertIsNone(self.feed(0, bits, 100))
+        self.assertEqual(self.log.events, [("key_press", "i"), ("key_release", "i")])
+
     def test_speed_limits_and_switching_layouts(self):
         self.assertEqual(self.decoder.arm_ms, 200)
         self.decoder.set_hands(1)
@@ -295,24 +325,26 @@ class TestLeftDial(unittest.TestCase):
         self.assertEqual(self.log.events, [("key_press", "q"), ("key_release", "q")])
 
     @unittest.skipUnless(CAMERA, "Camera dependencies are optional")
-    def test_migrate_old_layouts_and_save_only_three_modes(self):
-        from core.keyboard import BINARY_CODES, DEFAULTS, TWO_HAND_CODES
+    def test_migrate_old_layouts_and_save_only_two_modes(self):
+        from core.keyboard import BINARY_CODES, DEFAULTS
         from examples.keyboard_settings import KeyboardSettings, read_layouts
 
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "keys.json"
-            old_grid = [TWO_HAND_CODES.get(code) for code in CELLS[2]]
+            old_grid = ["x"] * 36
             for old in (
                 {"version": 1, "1": ["x"]*25, "2": old_grid},
                 {"version": 2, "1": list(BINARY_CODES.values()), "2": ["y"]*29,
                  "4": ["x"]*25, "5": old_grid, "dial": ["z"]*25},
                 {"version": 3, "1": [DEFAULTS[1].get(code) for code in CELLS[1]], "2": old_grid,
                  "4": ["x"]*25, "5": ["y"]*36, "6": ["z"]*29, "dial": ["z"]*25},
+                {"version": 4, "1": [DEFAULTS[1].get(code) for code in CELLS[1]], "2": old_grid,
+                 "dial": ["z"]*25},
             ):
                 path.write_text(json.dumps(old))
                 layouts = read_layouts(path)
                 self.assertEqual(layouts[1], DEFAULTS[1])
-                self.assertEqual(layouts[2], DEFAULTS[2])
+                self.assertNotIn(2, layouts)
                 self.assertEqual(layouts[DIAL], DEFAULTS[DIAL] if old["version"] == 1
                                  else dict.fromkeys(CELLS[DIAL], "z"))
             old["1"][0] = "9"
@@ -330,12 +362,12 @@ class TestLeftDial(unittest.TestCase):
                 self.assertEqual(editor.selected, code)
             editor.assign("7")
             editor.save()
-            self.assertEqual(set(json.loads(path.read_text())), {"version", "1", "2", "dial"})
+            self.assertEqual(set(json.loads(path.read_text())), {"version", "1", "dial"})
             fresh = KeyboardDecoder(hands=DIAL)
             KeyboardSettings(fresh, path)
             self.assertEqual(fresh.key_for(("01", "1")), "7")
             self.assertEqual(fresh.bindings(1)["binary", "00001"], "9")
-            self.assertEqual(fresh.bindings(2)["00001", "00001"], "8")
+            self.assertEqual(json.loads(path.read_text())["version"], 5)
 
     @unittest.skipUnless(CAMERA, "Camera dependencies are optional")
     def test_camera_switch_to_dial_click_three_fingers_and_open_settings(self):
@@ -375,7 +407,7 @@ class TestLeftDial(unittest.TestCase):
                 n = cv.waitKey.call_count
                 callback = cv.setMouseCallback.call_args.args[1]
                 if n == 1:
-                    return ord("3")
+                    return ord("2")
                 if n in (2, 8):
                     # The 1080-wide panel is centered in the 1324-wide preview.
                     callback(cv2.EVENT_LBUTTONDOWN, 122 + (515 if n == 2 else 630), 33, 0, None)

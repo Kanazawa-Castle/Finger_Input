@@ -14,7 +14,7 @@ class TestHandGuide(unittest.TestCase):
         mode = 1
         decoder = KeyboardDecoder(hands=mode)
         keys = tuple(decoder.key_for(code) for code in CELLS[mode])
-        panel = layout(mode, None, None, keys)
+        panel = layout(None, keys)
         for n in range(1, 30):
             row, col = divmod(n-1, 7) if n <= 26 else (4, n-27)
             # Thumb, index, middle, ring, pinky centers in the small hand.
@@ -29,8 +29,8 @@ class TestHandGuide(unittest.TestCase):
 
         decoder = KeyboardDecoder()
         keys = tuple(decoder.key_for(code) for code in CELLS[1])
-        first = layout(1, None, 1, keys)
-        other = layout(1, None, 1, ("z", *keys[1:]))
+        first = layout(1, keys)
+        other = layout(1, ("z", *keys[1:]))
         self.assertEqual(first.crop((0, 0, 25, 31)).tobytes(), other.crop((0, 0, 25, 31)).tobytes())
         self.assertNotEqual(first.crop((26, 0, 51, 31)).tobytes(), other.crop((26, 0, 51, 31)).tobytes())
 
@@ -40,7 +40,7 @@ class TestHandGuide(unittest.TestCase):
         from examples.keyboard_hands import LIVE_WIDTH
 
         display = KeyboardDisplay(live=False)
-        decoder = KeyboardDecoder(hands=2)
+        decoder = KeyboardDecoder()
         left = HandState("left", FingerState(False, True, True, True, True))
         right = HandState("right", FingerState(True, True, True, False, True))
         for width in (640, 960):

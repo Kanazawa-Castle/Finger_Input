@@ -1,4 +1,4 @@
-"""Keyboard preview. 1 left, 2 grid, 3 left dial, S bindings."""
+"""Keyboard preview. 1 left, 2 left dial, S bindings."""
 import argparse
 import os
 from concurrent.futures import ThreadPoolExecutor
@@ -118,9 +118,9 @@ def preview(args, io, *, trial=None, settings_path=PREFERENCE):
                     break
                 if cv2.getWindowProperty(camera_preview.TITLE, cv2.WND_PROP_VISIBLE) < 1:
                     break
-                if key in (ord("1"), ord("2")):
-                    decoder.set_hands(int(chr(key)))
-                elif key == ord("3"):
+                if key == ord("1"):
+                    decoder.set_hands(1)
+                elif key == ord("2"):
                     decoder.set_hands(DIAL)
                 elif decoder.hands == DIAL and key in (ord("f"), ord("F")):
                     decoder.set_dial_fingers(3 if decoder.dial_fingers == 5 else 5)
@@ -137,19 +137,29 @@ def preview(args, io, *, trial=None, settings_path=PREFERENCE):
     print(f"Frames processed: {count}, dropped: {stream.dropped}")
 
 
+def add_dial_options(parser):
+    def hold_ms(value):
+        ms = int(value)
+        if not 70 <= ms <= 300:
+            raise argparse.ArgumentTypeError("must be between 70 and 300")
+        return ms
+
+    parser.add_argument("--dial-fingers", type=int, choices=(3, 5), default=5)
+    parser.add_argument("--dial-hold-ms", type=hold_ms, default=HOLD_MS,
+                        help="Dial confirmation time in ms (70-300, default %(default)s)")
+
+
 def main(*, live=False):
     parser = argparse.ArgumentParser(description="Live Windows keyboard input" if live else __doc__)
     parser.add_argument("--camera", type=int, default=0)
     parser.add_argument("--frames", type=int, default=0, help="Stop after N frames (0: unlimited)")
     parser.add_argument("--device", choices=("auto", "cpu", "gpu"), default="auto")
     layout = parser.add_mutually_exclusive_group()
-    layout.add_argument("--hands", type=int, choices=(1, 2), default=1,
-                        help="1 left (default), 2 two-hand grid")
+    layout.add_argument("--hands", type=int, choices=(1,), default=1,
+                        help="1 left (default)")
     layout.add_argument("--dial", action="store_const", dest="hands", const=DIAL,
                         help="Start in left-hand dial mode")
-    parser.add_argument("--dial-fingers", type=int, choices=(3, 5), default=5)
-    parser.add_argument("--dial-hold-ms", type=int, default=HOLD_MS,
-                        help="Dial confirmation time in ms (70-300, default %(default)s)")
+    add_dial_options(parser)
     parser.add_argument("--mute", action="store_true", help="Start without key sounds (M toggles sound)")
     output = parser.add_mutually_exclusive_group()
     parser.add_argument("--romaji", action="store_true",
@@ -161,8 +171,6 @@ def main(*, live=False):
     args = parser.parse_args()
     if args.romaji and getattr(args, "handler", None) not in (None, "examples.keyboard_input:handle"):
         parser.error("--romaji requires the built-in keyboard decoder")
-    if not 70 <= args.dial_hold_ms <= 300:
-        parser.error("--dial-hold-ms must be between 70 and 300")
 
     try:
         if args.live:

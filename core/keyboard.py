@@ -1,4 +1,4 @@
-"""Binary, two-hand grid and left-hand dial keyboards."""
+"""Binary and left-hand dial keyboards."""
 from __future__ import annotations
 
 from collections import deque
@@ -15,24 +15,12 @@ from core.recognition import FINGERS
 Layout = int | str
 PoseCode = tuple[str, str]
 
-# Original two-hand layout. Left chooses the row, right chooses the column.
-TWO_HAND_SHAPES = ("00001", "00011", "00010", "00110", "00100", "01100")
-TWO_HAND_CODES = {
-    (left, right): key
-    for left, keys in zip(TWO_HAND_SHAPES, ("abcdef", "lkjihg", "mnopqr", "xwvuts", "yz", ""))
-    for right, key in zip(TWO_HAND_SHAPES, keys)
-}
-# The final (left peace) row is unused by the original alphabet.
-GRID_CODES = {**TWO_HAND_CODES, ("01100", "00001"): "backspace",
-              ("01100", "00100"): "space", ("01100", "01100"): "enter"}
-
 # A bent thumb is bit 0, a bent pinky bit 4. Keep open hands and fists neutral.
 BINARY_CODES = {("binary", f"{n:05b}"): key
                 for n, key in enumerate((*ascii_lowercase, "space", "backspace", "enter"), 1)}
 ONE_HAND_CODES = {code: key for code, key in BINARY_CODES.items() if key not in "cfjlqvx"}
-GRID_CELLS = tuple((left, right) for left in TWO_HAND_SHAPES for right in TWO_HAND_SHAPES)
-CELLS = {1: tuple(BINARY_CODES), 2: GRID_CELLS, DIAL: tuple(CODES)}
-DEFAULTS = {1: ONE_HAND_CODES, 2: GRID_CODES, DIAL: CODES}
+CELLS = {1: tuple(BINARY_CODES), DIAL: tuple(CODES)}
+DEFAULTS = {1: ONE_HAND_CODES, DIAL: CODES}
 ASSIGNABLE = (*ascii_lowercase, *digits, "space", "backspace", "enter", "tab",
               "left", "right", "up", "down", "delete", "esc")
 
@@ -51,12 +39,6 @@ def binary_value(frame: HandFrame) -> int | None:
     if not bits or "?" in bits:
         return None
     return sum(1 << i for i, bit in enumerate(bits) if bit == "0")
-
-
-def grid_bits(hand: HandState | None) -> str:
-    """All six shapes have the same thumb bit. Preserve the saved slot IDs."""
-    bits = full_bits(hand)
-    return "0" + bits[1:] if bits else ""
 
 
 def is_fist(hand: HandState | None) -> bool:
@@ -134,7 +116,8 @@ class KeyboardDecoder:
     """Use one instance per keyboard session, fed only READY frames."""
 
     def __init__(self, *, hands: Layout = 1, debounce_ms: int = 160, arm_ms: int | None = None,
-                 dial_fingers: int = 5, dial_hold_ms: int = HOLD_MS, romaji: bool = False):
+                 dial_fingers: int = 5, dial_hold_ms: int = HOLD_MS, romaji: bool = False,
+                 left_only: bool = False):
         if debounce_ms < 0:
             raise ValueError("debounce_ms must be non-negative")
         if not 70 <= dial_hold_ms <= 300:
@@ -142,6 +125,7 @@ class KeyboardDecoder:
         self.debounce_ms = debounce_ms
         self.arm_ms = arm_ms
         self.dial_hold_ms = dial_hold_ms
+        self.left_only = left_only
         self.romaji = romaji
         self.ime_pending = romaji
         self._layouts = {hands: dict(keys) for hands, keys in DEFAULTS.items()}
@@ -191,7 +175,7 @@ class KeyboardDecoder:
     def set_hands(self, hands: Layout) -> None:
         """Discard pending gestures on a layout change."""
         if hands not in CELLS:
-            raise ValueError("hands must be 1, 2 or 'dial'")
+            raise ValueError("hands must be 1 or 'dial'")
         if hands != getattr(self, "hands", None):
             self.hands = hands
             self.reset()
@@ -229,15 +213,9 @@ class KeyboardDecoder:
         self._incomplete = False
 
     def _standard(self, frame: HandFrame, io: InputController) -> str | None:
-        if self.hands == 1:
-            value = binary_value(frame)
-            pose = full_bits(frame.left)
-            neutral = value == 0
-            code = ("binary", f"{value:05b}") if value is not None else None
-        else:
-            code = grid_bits(frame.left), grid_bits(frame.right)
-            pose = "".join(code) if all(code) else ""
-            neutral = bool(pose) and "01111" in code
+        value = binary_value(frame)
+        pose = full_bits(frame.left)
+        code = ("binary", f"{value:05b}") if value is not None else None
 
         # Keep time across a brief occlusion only if all visible bits agree.
         # Recheck the gap on recovery, and never send from a partial pose.
@@ -251,7 +229,7 @@ class KeyboardDecoder:
             else:
                 self._clear_candidate()
             return None
-        if neutral:
+        if value == 0:
             self.confirmed_code = None
         if code is None or code == self.confirmed_code or self.key_for(code) is None:
             self._clear_candidate()
@@ -300,9 +278,10 @@ class KeyboardDecoder:
 
     def process(self, frame: HandFrame, io: InputController | None, *, aspect: float = 1.0) -> str | None:
         """Consume one READY frame. With no output, only track the dial."""
-        if self.hands == DIAL and frame.right is not None:
+        left_only = self.left_only or self.hands == DIAL
+        if left_only and frame.right is not None:
             frame = replace(frame, right=None)
-        if ((self.hands == DIAL and frame.left is None)
+        if ((left_only and frame.left is None)
                 or (frame.left is not None and frame.left.tracking_reset)
                 or (frame.right is not None and frame.right.tracking_reset)):
             self.reset()
@@ -321,7 +300,7 @@ class KeyboardDecoder:
             else:
                 self._clear_candidate()
             return None
-        stroke_hand = frame.left if self.hands == DIAL else frame.right
+        stroke_hand = frame.left if left_only else frame.right
         if self.armed and is_fist(stroke_hand):
             return self._drop(stroke_hand, frame.timestamp_ms, io, aspect)
         # Keep partial releases out of the key decoder until the fingers reopen.
@@ -351,8 +330,7 @@ class KeyboardDecoder:
         if not io.key_tap(key):
             return None
         if self.hands == DIAL:
-            self.dial.locked = True
-            self.dial.status = "release"
+            self.dial.confirm()
         self.confirmed_code = code
         self._clear_candidate()
         return key

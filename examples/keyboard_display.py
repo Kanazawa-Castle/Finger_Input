@@ -5,10 +5,9 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from core.keyboard import CELLS, TWO_HAND_SHAPES, binary_value, grid_bits, is_fist
+from core.keyboard import CELLS, binary_value, is_fist
 from core.keyboard_dial import DIAL
 from .camera_preview import FONT, JP, PANEL_WIDTH, SMALL, _font
-from .camera_trial import describe
 from .keyboard_hands import LIVE_WIDTH, live_hands, reference
 from .keyboard_romaji import reading
 
@@ -25,77 +24,35 @@ HISTORY = _font(25) or ImageFont.load_default(25)
 HEIGHT = 158
 MODE_NAMES = {
     1: "片手" if JP else "One",
-    2: "両手 6×6" if JP else "Grid 6×6",
     DIAL: "左手ダイヤル" if JP else "Left dial",
 }
 SHORT = {"space": "SP", "backspace": "BS", "enter": "Ent", "delete": "Del",
          "left": "<", "right": ">", "up": "Up", "down": "Dn", "tab": "Tab", "esc": "Esc"}
 
 
-def finger_names():
-    fingers = "親人中薬小" if JP else "TIMRP"
-    return ["".join(name for name, bit in zip(fingers, bits) if bit == "1")
-            for bits in TWO_HAND_SHAPES]
-
-
 @lru_cache(maxsize=96)
-def layout(hands, row, shape, assignments):
-    """Render the active decoder's assignments, including unused cells."""
-    if hands == 1:
-        labels = tuple(SHORT.get(key, (key or "-").upper()) for key in assignments)
-        return reference(hands, labels, shape, HEIGHT)
-    panel = Image.new("RGB", (PANEL_WIDTH, HEIGHT), BACKGROUND)
-    draw = ImageDraw.Draw(panel)
-    codes = dict(zip(CELLS[hands], assignments))
-    rows = columns = TWO_HAND_SHAPES
-    title = "左↓ 右→" if JP else "L / R"
-    top, step = 32, 21
-    draw.text((12, 13), title, font=SMALL, anchor="lm", fill=MUTED)
-    names_by_column = finger_names()
-    for j, bits in enumerate(columns):
-        x = 100 + j * 48
-        names = names_by_column[j]
-        draw.text((x, 13), names, font=SMALL, anchor="mm", fill=AMBER if shape == bits else MUTED)
-        draw.text((24, top + j * step), names, font=SMALL, anchor="lm",
-                  fill=AMBER if row == bits else MUTED)
-    for i, name in enumerate(rows):
-        y = top + i * step
-        for j, bits in enumerate(columns):
-            x = 100 + j * 48
-            key = codes.get((name, bits)) or "-"
-            selected = row == name and shape == bits and key != "-"
-            bg = "#304153" if row == name or shape == bits else "#222c37"
-            half = step // 2 - 1
-            draw.rounded_rectangle((x-22, y-half, x+22, y+half), radius=4,
-                                   fill=AMBER if selected else bg)
-            draw.text((x, y-1), SHORT.get(key, key), font=SMALL, anchor="mm",
-                      fill=BACKGROUND if selected else "white")
-    return panel
+def layout(shape, assignments):
+    labels = tuple(SHORT.get(key, (key or "-").upper()) for key in assignments)
+    return reference(1, labels, shape, HEIGHT)
 
 
-def status_text(frame, decoder, row, shape):
+def status_text(frame, decoder, shape):
+    side = ("左手" if JP else "left hand") if decoder.left_only else ("右手" if JP else "right hand")
     if decoder.enter.locked:
-        return "Enter 確定   右手を開く" if JP else "Enter sent   Open right hand"
-    if is_fist(frame.right):
-        return "右グーを素早く下げて止める" if JP else "Drop right fist quickly and stop"
-    if decoder.hands == 2 and (frame.left is None or frame.right is None):
-        return "両手を映してください" if JP else "Show both hands"
+        return f"Enter 確定   {side}を開く" if JP else f"Enter sent   Open {side}"
+    if is_fist(frame.left if decoder.left_only else frame.right):
+        return f"{side}を握って素早く下げて止める" if JP else f"Drop {side} fist quickly and stop"
     if frame.left is None:
         return "左手を映してください" if JP else "Show left hand"
     if decoder.last_frame_id != frame.frame_id:
         return "追跡の再開を待っています" if JP else "Waiting for tracking"
     if decoder.candidate_key:
         return f"{decoder.debounce_ms} ms 保持で確定" if JP else f"Hold for {decoder.debounce_ms} ms"
-    if decoder.hands == 1:
-        if shape is None:
-            return "指の形を確認中" if JP else "Checking fingers"
-        if shape == 0:
-            return "曲げた指の合計で入力" if JP else "Bend fingers to choose a number"
-        code = ("binary", f"{shape:05b}")
-    else:
-        if row not in TWO_HAND_SHAPES or shape not in TWO_HAND_SHAPES:
-            return "左手で行、右手で列を選択" if JP else "Left selects row, right selects column"
-        code = row, shape
+    if shape is None:
+        return "指の形を確認中" if JP else "Checking fingers"
+    if shape == 0:
+        return "曲げた指の合計で入力" if JP else "Bend fingers to choose a number"
+    code = ("binary", f"{shape:05b}")
     if decoder.confirmed_code == code:
         return "確定済み   連打は一度開く" if JP else "Confirmed   Open to repeat"
     return "未割り当て" if JP else "Unassigned"
@@ -109,6 +66,7 @@ class KeyboardDisplay:
         self.history = []
         self.probe = False
         self.sound = True
+        self.sound_key = "M"
         self.letters = ""
 
     def confirm(self, key, *, probe=False):
@@ -163,9 +121,9 @@ class KeyboardDisplay:
         heading = f"{title}  /  {mode}"
         draw.text((info_x, 23), heading, font=SMALL, anchor="lm",
                   fill=LIVE if self.live else GREEN)
-        shortcuts = "1/2/3  S 設定" if JP else "1/2/3  S Edit"
+        shortcuts = "1/2  S 設定" if JP else "1/2  S Edit"
         if not compact:
-            shortcuts = "1 片手  2 両手  3 ダイヤル  S 設定" if JP else "1 Left   2 Grid   3 Dial   S Edit"
+            shortcuts = "1 片手  2 ダイヤル  S 設定" if JP else "1 Left   2 Dial   S Edit"
         if self.romaji:
             shortcuts = ("ローマ字" if JP else "Romaji") + ("  " + shortcuts if not compact else "")
         draw.text((panel.width-10, 23), shortcuts, font=SMALL, anchor="rm", fill=MUTED)
@@ -173,24 +131,22 @@ class KeyboardDisplay:
         while draw.textlength("".join(recent), font=HISTORY) > panel.width - info_x - 14:
             recent.pop(0)
         draw.text((info_x, 57), "".join(recent) or "-", font=HISTORY, anchor="lm", fill="white")
-        if decoder.hands == 1:
-            row, shape = None, binary_value(frame)
-            if shape is None:
-                bits = "—"
-            else:
-                terms = [str(1 << i) for i in range(5) if shape & (1 << i)]
-                plus = "+" if compact else " + "
-                bits = f"{shape:05b}     {plus.join(terms) or '0'} = {shape}"
+        shape = binary_value(frame)
+        if shape is None:
+            bits = "—"
         else:
-            bits = f"L  {describe('keyboard', frame.left)}       R  {describe('keyboard', frame.right)}"
-            row, shape = grid_bits(frame.left), grid_bits(frame.right)
+            terms = [str(1 << i) for i in range(5) if shape & (1 << i)]
+            plus = "+" if compact else " + "
+            bits = f"{shape:05b}     {plus.join(terms) or '0'} = {shape}"
         draw.text((info_x, 91), bits, font=SMALL if compact else FONT, anchor="lm", fill=MUTED)
-        status = TARGET_HINT if self.waiting_for_target else status_text(frame, decoder, row, shape)
+        status = TARGET_HINT if self.waiting_for_target else status_text(frame, decoder, shape)
         draw.text((14, 131), status, font=SMALL, anchor="lm", fill="white" if decoder.armed else AMBER)
         hint = "F12  STOP" if self.live else ("T  テスト" if JP else "T  Test")
-        sound = ("M 音 " if JP else "M Audio ") + ("ON" if self.sound else "OFF")
+        sound = self.sound_key + (" 音 " if JP else " Audio ") + ("ON" if self.sound else "OFF")
         speed = f"+/- {decoder.debounce_ms}ms"
         drop = "右振り下ろし → Enter" if JP else "Drop right fist = Enter"
+        if decoder.left_only:
+            drop = "左振り下ろし → Enter" if JP else "Drop left fist = Enter"
         room = panel.width - 42 - draw.textlength(status, font=SMALL)
         for part in (sound, speed, drop):
             extended = f"{part}   {hint}"
@@ -198,11 +154,8 @@ class KeyboardDisplay:
                 hint = extended
         draw.text((panel.width-15, 131), hint, font=SMALL, anchor="rm", fill=MUTED)
 
-        if decoder.hands == 2:
-            row = row if row in TWO_HAND_SHAPES else None
-            shape = shape if shape in TWO_HAND_SHAPES else None
         assignments = tuple(decoder.key_for(code) for code in CELLS[decoder.hands])
-        grid = layout(decoder.hands, row, shape, assignments)
+        grid = layout(shape, assignments)
         footer = Image.new("RGB", (panel.width + PANEL_WIDTH + LIVE_WIDTH, HEIGHT))
         footer.paste(panel)
         footer.paste(grid, (panel.width, 0))

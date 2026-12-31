@@ -7,10 +7,10 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw
 
-from core.keyboard import ASSIGNABLE, BINARY_CODES, CELLS, DEFAULTS, TWO_HAND_CODES, KeyboardDecoder
+from core.keyboard import ASSIGNABLE, BINARY_CODES, CELLS, DEFAULTS, KeyboardDecoder
 from core.keyboard_dial import DIAL
 from .keyboard_dial import GROUPS, LABELS
-from .keyboard_display import FONT, JP, MODE_NAMES, SHORT, SMALL, finger_names
+from .keyboard_display import FONT, JP, MODE_NAMES, SHORT, SMALL
 
 PREFERENCE = Path(__file__).resolve().parents[1] / ".keyboard-layout.json"
 WIDTH, HEIGHT = 840, 660
@@ -19,16 +19,15 @@ WIDTH, HEIGHT = 840, 660
 def read_layouts(path):
     """Keep bindings attached to the original pose codes across mode changes."""
     data = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(data, dict) or data.get("version") not in (1, 2, 3, 4):
+    if not isinstance(data, dict) or data.get("version") not in (1, 2, 3, 4, 5):
         raise ValueError("Unknown keyboard settings format")
     version = data["version"]
     if version == 1:
-        data = {"2": data.get("2"), DIAL: data.get(DIAL, list(DEFAULTS[DIAL].values()))}
-    elif version == 2:
-        # The 6x6 cells lived under 5. Never reinterpret two-hand binary slots.
-        data["2"] = data.get("5")
-        if data.get("1") == list(BINARY_CODES.values()):
-            del data["1"]
+        if not isinstance(data.get("2"), list) or len(data["2"]) != 36:
+            raise ValueError("Invalid legacy settings")
+        data = {DIAL: data.get(DIAL, list(DEFAULTS[DIAL].values()))}
+    elif version == 2 and data.get("1") == list(BINARY_CODES.values()):
+        del data["1"]
     layouts = {}
     for hands, cells in CELLS.items():
         if hands == 1 and version < 3 and "1" not in data:
@@ -40,13 +39,11 @@ def read_layouts(path):
         if any(key is not None and key not in ASSIGNABLE for key in keys):
             raise ValueError("Unsupported key")
         layouts[hands] = {code: key for code, key in zip(cells, keys) if key is not None}
-    if version < 4 and layouts[2] == TWO_HAND_CODES:
-        layouts[2] = DEFAULTS[2].copy()
     return layouts
 
 
 def write_layouts(path, layouts):
-    data = {"version": 4}
+    data = {"version": 5}
     for hands, cells in CELLS.items():
         data[str(hands)] = [layouts[hands].get(code) for code in cells]
     with NamedTemporaryFile(dir=path.parent, delete=False) as temp:
@@ -161,7 +158,7 @@ class KeyboardSettings:
             names = LABELS[self.decoder.dial_fingers][::-1]
             rows = [f"{i:02}   {name}" for i, name in enumerate(GROUPS, 1)][::-1]
             axis = "曲げる指 →" if JP else "Bend >"
-        elif self.hands == 1:
+        else:
             names = []
             rows = []
             axis = ("曲げる指    親 1    人 2    中 4    薬 8    小 16" if JP
@@ -170,10 +167,8 @@ class KeyboardSettings:
                 key = self.draft.get(code, "—")
                 button(26 + 133*(i % 6), 109 + 44*(i // 6), 125, 38,
                        f"{i+1:02}    {SHORT.get(key, key)}", "select", code, code == self.selected)
-            label(811, 91, "右振り下ろし → Enter" if JP else "Right drop = Enter", anchor="rm")
-        else:
-            names = rows = finger_names()
-            axis = "左 ↓  右 →" if JP else "L / R"
+            side = ("左" if JP else "Left") if self.decoder.left_only else ("右" if JP else "Right")
+            label(811, 91, side + ("振り下ろし → Enter" if JP else " drop = Enter"), anchor="rm")
         label(26, 29, title + ("   /   キー割り当て" if JP else "   /   Key bindings"), FONT)
         label(814, 29, "入力を一時停止中" if JP else "Input paused", fill="#cccccc", anchor="rm")
         label(26, 64, "1    変更したいマスを選択" if JP else "1    Select a cell")

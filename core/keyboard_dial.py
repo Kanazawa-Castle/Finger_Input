@@ -21,7 +21,8 @@ RELEASE_MS = 25
 GAP_MS = 100
 CENTER_MS = 200
 CENTER_TOLERANCE = 8
-SETTLE_MS = 65
+# Allow two camera intervals even at 15 fps. This does not delay a stable key.
+SETTLE_MS = 140
 HYSTERESIS = 2
 DRIFT_LIMIT = 12
 
@@ -58,14 +59,23 @@ class LeftDial:
         self.gap_expired = False
         self.release_ms = None
         self.locked = False
+        self.pressed = ()
         self.status = "open"
+
+    def _lock(self, status, pressed=()):
+        self.locked = True
+        self.pressed = pressed
+        self.release_ms = None
+        self.status = status
+
+    def confirm(self):
+        self._lock("release", self.last_bent)
 
     def begin_drop(self):
         """Suspend selection during a left-fist stroke, retaining the dial center."""
-        self.locked = True
-        self.bend_angle = self.release_ms = self.last_known_ms = None
+        self._lock("drop")
+        self.bend_angle = self.last_known_ms = None
         self.bridging = False
-        self.status = "drop"
 
     def _calibrate(self, angle, opened, now, arm_ms):
         if not opened:
@@ -119,29 +129,34 @@ class LeftDial:
         raw = relative(angle, self.zero)
         self.angle = max(-50, min(50, raw))
         if abs(raw) > 55:
-            self.locked = True
-            self.release_ms = None
-            self.status = "range"
+            self._lock("range")
             return None
-        # Keep the needle and group in sync even when one extended digit is
-        # obscured. A partial reading cannot unlock a held key or emit a new one.
+        opened = bent == ()
         if bent is None:
             visible = [getattr(fingers, name) for name in TRACKED[count]]
             if False not in visible and visible.count(None) == 1:
-                self._rotate(now)
-        if bent == ():
+                # Release only if every finger used for the last key is visibly open.
+                opened = bool(self.pressed) and all(getattr(fingers, name) is True
+                                                    for name in self.pressed)
+                if not opened:
+                    self._rotate(now)
+        if opened:
             self.bend_angle = None
             self._rotate(now)
             if self.release_ms is None:
                 self.release_ms = now
             if now - self.release_ms >= RELEASE_MS:
                 self.locked = False
+                self.pressed = ()
             self.status = "release" if self.locked else "ready"
             return None
 
-        # The next bend can itself be the first sample after the release interval.
-        if self.release_ms is not None and bent is not None and now - self.release_ms >= RELEASE_MS:
-            self.locked = False
+        # One open frame suffices between distinct poses. Debounce same-pose repeats.
+        if self.release_ms is not None and bent is not None:
+            changed = self.pressed and bent != self.pressed and bent in BENDS[count]
+            if changed or now - self.release_ms >= RELEASE_MS:
+                self.locked = False
+                self.pressed = ()
         self.release_ms = None
         if self.locked:
             self.status = "release"
@@ -156,8 +171,7 @@ class LeftDial:
             self.bend_angle = self.angle
         if (abs(self.angle - self.bend_angle) > DRIFT_LIMIT
                 or abs(self.angle - CENTERS[self.group]) > 10 + DRIFT_LIMIT):
-            self.locked = True
-            self.status = "drift"
+            self._lock("drift")
             return None
         if bent not in BENDS[count]:
             self.status = "invalid"

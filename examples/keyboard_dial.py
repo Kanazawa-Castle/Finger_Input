@@ -103,7 +103,7 @@ class DialDisplay:
         draw.line((736, 0, 736, HEIGHT), fill=CARD)
         draw.line((0, 630, 736, 630), fill=CARD)
         label(30, 33, "L E F T   D I A L", FONT, GREEN, "lm")
-        sound = ("M  音 " if JP else "M  Sound ") + ("ON" if display.sound else "OFF")
+        sound = display.sound_key + ("  音 " if JP else "  Sound ") + ("ON" if display.sound else "OFF")
         label(308, 33, sound, SMALL, MUTED)
         for action, box in BUTTONS.items():
             selected = decoder.dial_fingers == action
@@ -212,7 +212,7 @@ class DialDisplay:
             label(x, 429, SHORT.get(value, value), KEY_FONT, color)
         draw.line((762, 467, 1054, 467), fill=CARD)
         for i, (shortcut, jp, en) in enumerate((
-            ("1 / 2 / 3", "片手・両手・ダイヤル", "One / Two / Dial"),
+            ("1 / 2", "片手・ダイヤル", "One / Dial"),
             ("Space", "変換（初期位置 05 の右端）", "Convert (05, rightmost)"),
             ("Enter", "左グーを振り下ろす", "Drop left fist"),
             ("F", "5本指・3本指の切替", "Toggle finger mode"),
