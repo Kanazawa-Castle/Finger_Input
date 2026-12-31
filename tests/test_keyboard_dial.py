@@ -146,7 +146,7 @@ class TestLeftDial(unittest.TestCase):
         self.feed(0, SINGLE[1], 70)
         self.feed(0, "1?111", 45)
         self.assertIsNone(self.feed(0, SINGLE[1], 56))
-        self.assertIsNone(self.feed(0, SINGLE[1], 89))
+        self.assertIsNone(self.feed(0, SINGLE[1], self.decoder.dial_hold_ms-1))
         self.assertEqual(self.feed(0, SINGLE[1], 1), "i")
 
     def test_turn_during_bend_commits_only_new_group(self):
@@ -155,7 +155,7 @@ class TestLeftDial(unittest.TestCase):
         self.assertEqual(self.decoder.candidate_key, "s")
         self.feed(40, SINGLE[1], 45)
         self.assertEqual(self.decoder.candidate_key, "z")
-        self.assertIsNone(self.feed(40, SINGLE[1], 89))
+        self.assertIsNone(self.feed(40, SINGLE[1], self.decoder.dial_hold_ms-1))
         self.assertEqual(self.feed(40, SINGLE[1], 1), "z")
         self.assertEqual(self.log.events, [("key_press", "z"), ("key_release", "z")])
 
@@ -179,7 +179,7 @@ class TestLeftDial(unittest.TestCase):
         for opened, delay, pose, key in ((OPEN, 16, SINGLE[2], "u"), ("?1111", 33, SINGLE[1], "i")):
             self.feed(0, opened, delay)
             self.assertIsNone(self.feed(0, pose, delay))
-            self.assertIsNone(self.feed(0, pose, 89))
+            self.assertIsNone(self.feed(0, pose, self.decoder.dial_hold_ms-1))
             self.assertEqual(self.feed(0, pose, 1), key)
 
     def test_obscured_pressed_finger_cannot_release_key(self):
@@ -190,7 +190,8 @@ class TestLeftDial(unittest.TestCase):
         self.assertEqual(self.log.events, [("key_press", "i"), ("key_release", "i")])
 
     def test_speed_limits_and_switching_layouts(self):
-        self.assertEqual(self.decoder.arm_ms, 200)
+        self.assertEqual(self.decoder.arm_ms, 90)
+        self.assertEqual(self.decoder.dial_hold_ms, 80)
         self.decoder.set_hands(1)
         self.assertEqual(self.decoder.arm_ms, 0)
         self.decoder.set_hands(DIAL)
@@ -266,6 +267,42 @@ class TestLeftDial(unittest.TestCase):
         self.assertIsNone(self.decoder.candidate_key)
         self.assertEqual(self.log.events, [("key_press", "y"), ("key_release", "y")])
 
+    def test_outer_keys_survive_wrist_movement_during_bend(self):
+        for side, key in ((-1, "space"), (1, "d")):
+            for angles in ((44, 52, 58, 60, 58), (36, 31, 27, 28, 28)):
+                with self.subTest(side=side, angles=angles):
+                    self.decoder.reset()
+                    self.log.events.clear()
+                    self.arm()
+                    self.feed(side*40)
+                    for angle in angles:
+                        self.feed(side*angle, SINGLE[0])
+                    self.assertEqual(self.log.events, [("key_press", key), ("key_release", key)])
+                    self.feed(side*27)
+                    self.assertEqual(self.decoder.dial.group, 3 if side < 0 else 1)
+
+    def test_turns_past_the_ends_stay_selectable_even_across_angle_wrap(self):
+        for side, group, expected in ((1, 0, "d"), (-1, 4, "space")):
+            for start in (60, 90, 150):
+                with self.subTest(side=side, start=start):
+                    self.decoder.reset()
+                    self.log.events.clear()
+                    self.arm()
+                    self.feed(side*start)
+                    for angle in (start, 110, 170, 179, -179, 100, 60):
+                        self.feed(side*angle, SINGLE[0])
+                        self.assertEqual(self.decoder.dial.group, group)
+                    self.assertEqual(self.log.events, [("key_press", expected), ("key_release", expected)])
+                    self.feed(0)
+                    self.assertEqual(self.decoder.dial.group, 2)
+
+    def test_outer_key_survives_one_hidden_finger_during_bend(self):
+        self.arm()
+        self.feed(40)
+        self.feed(40, SINGLE[1])
+        self.assertIsNone(self.feed(26, "1?111", 45))
+        self.assertEqual(self.feed(26, SINGLE[1], 45), "z")
+
     def test_repeat_needs_release_and_unknown_resets_hold(self):
         self.arm()
         self.tap(0, SINGLE[1], "i")
@@ -280,7 +317,7 @@ class TestLeftDial(unittest.TestCase):
         self.feed(0, SINGLE[1])
         self.feed(0, "1?111", 180)
         self.feed(0, SINGLE[1])
-        self.assertIsNone(self.feed(0, SINGLE[1], 89))
+        self.assertIsNone(self.feed(0, SINGLE[1], self.decoder.dial_hold_ms-1))
         self.assertEqual(self.feed(0, SINGLE[1], 1), "i")
 
     def test_two_finger_transition_restarts_timer(self):
@@ -288,14 +325,13 @@ class TestLeftDial(unittest.TestCase):
         self.arm()
         self.feed(0, THREE[0])
         self.feed(0, THREE[3], 150)
-        self.assertIsNone(self.feed(0, THREE[3], 89))
+        self.assertIsNone(self.feed(0, THREE[3], self.decoder.dial_hold_ms-1))
         self.assertEqual(self.feed(0, THREE[3], 1), "e")
 
-    def test_missing_data_range_and_switch_cancel_input(self):
+    def test_missing_data_and_switch_cancel_input(self):
         self.arm()
         self.feed(60)
         self.feed(50, SINGLE[2])
-        self.feed(50, SINGLE[2], 250)
         self.feed(0, size=0)
         self.assertFalse(self.decoder.armed)
         self.arm()
@@ -419,7 +455,7 @@ class TestLeftDial(unittest.TestCase):
         self.assertEqual(cv.imshow.call_count, len(data))
 
     @unittest.skipUnless(CAMERA, "Camera dependencies are optional")
-    def test_needle_filters_small_jitter_but_follows_large_turn_immediately(self):
+    def test_angle_readout_filters_small_jitter_but_follows_large_turn_immediately(self):
         from examples.keyboard_dial import DialDisplay
 
         view = DialDisplay()
@@ -467,6 +503,52 @@ class TestLeftDial(unittest.TestCase):
         np.testing.assert_array_equal(wide[:, 50:-50], view)
 
     @unittest.skipUnless(CAMERA, "Camera dependencies are optional")
+    def test_stationary_guide_reuses_pixels_only_while_contents_match(self):
+        from examples.keyboard_dial import DialDisplay
+
+        display = DialDisplay()
+        self.arm()
+        def render():
+            return display.guide(self.frames.previous, self.decoder, side="right")
+
+        idle = render()
+        self.feed(2)
+        self.assertIs(render(), idle)
+        self.feed(2, SINGLE[0])
+        pending = render()
+        self.assertNotEqual(idle.tobytes(), pending.tobytes())
+        self.assertEqual(self.feed(2, SINGLE[0], 80), "a")
+        self.assertNotEqual(render().tobytes(), pending.tobytes())
+
+    @unittest.skipUnless(CAMERA, "Camera dependencies are optional")
+    def test_tray_selector_keeps_every_tile_inside_transparent_canvas(self):
+        from examples.keyboard_dial import DialDisplay, GUIDE_TOP, SIDE_INSET, positions
+
+        display = DialDisplay()
+        self.arm()
+        for group, angle in enumerate((40, 20, 0, -20, -40)):
+            self.feed(angle)
+            for elapsed in (0, 100, 210):
+                if elapsed:
+                    self.feed(angle, ms=100 if elapsed == 100 else 110)
+                for side in ("left", "right"):
+                    guide = display.guide(self.frames.previous, self.decoder, side=side)
+                    alpha = guide.getchannel("A")
+                    x1, y1, x2, y2 = alpha.getbbox()
+                    self.assertGreater(min(x1, y1, guide.width-x2, guide.height-y2), 0)
+                    boxes, keys = positions(group, elapsed, compact=True, side=side)
+                    offset = SIDE_INSET if side == "left" else 0
+                    for x, y in boxes + keys:
+                        self.assertEqual(alpha.getpixel((x-offset, y-GUIDE_TOP)), 255)
+                    for x, y in boxes:
+                        for kx, ky in keys:
+                            if abs(kx-x) <= 66:
+                                self.assertLess(ky+46, y-39)
+                    self.assertGreater(min(boxes[0][1], boxes[-1][1])-boxes[2][1], 140)
+                    # No pointer, base, or angle readout below the middle group.
+                    self.assertIsNone(alpha.crop((300-offset, 220, 436-offset, guide.height)).getbbox())
+
+    @unittest.skipUnless(CAMERA, "Camera dependencies are optional")
     def test_candidates_stay_above_each_square_and_highlight_only_confirmation(self):
         import numpy as np
         from examples.keyboard_dial import DialDisplay, WIDTH, HEIGHT, positions
@@ -499,9 +581,12 @@ class TestLeftDial(unittest.TestCase):
             self.assertLess(before[y-17, x-17, 0], 100)
             self.assertEqual(after[y-17, x-17, 0], 255)
             for view in (before, after):
-                face = view[66:630, :736]
-                self.assertTrue(np.array_equal(face[:, :, 0], face[:, :, 1]))
-                self.assertTrue(np.array_equal(face[:, :, 1], face[:, :, 2]))
+                # The preview background extends through the empty dial area.
+                np.testing.assert_array_equal(view[500, 368], view[100, 10])
+                self.assertGreater(view[500, 368, 0], 10)
+                tile = view[y-17:y+17, x-17:x+17]
+                np.testing.assert_array_equal(tile[:, :, 0], tile[:, :, 1])
+                np.testing.assert_array_equal(tile[:, :, 1], tile[:, :, 2])
             self.feed(angle)
             self.assertEqual(self.decoder.confirmed_code, (f"{i+1:02}", "1"))
 

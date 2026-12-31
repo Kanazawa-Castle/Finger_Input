@@ -48,7 +48,7 @@ def _mode_bar(width, choice, live, status):
 
 @contextmanager
 def _live_shortcuts():
-    """Reserve F6, F7 and F8 only during a windowless Windows session."""
+    """Reserve F6, F7 and F8 on the thread that polls for mode changes."""
     from ctypes import byref, windll, wintypes
 
     user = windll.user32
@@ -128,7 +128,9 @@ class IntegratedInput:
             if not self.choice or not self.ready or self.keyboard.editing or self.pointer.editing:
                 self.pointer.pause()
                 self.status = "WAIT"
-                if self.decoder.last_frame_id is not None:
+                if not self.ready and self.choice and not self.keyboard.editing and not self.pointer.editing:
+                    self.decoder.tracking_lost(frame.timestamp_ms)
+                elif self.decoder.last_frame_id is not None:
                     self.decoder.reset()
                 return
             self.status = self.pointer.handle(frame, self.io)
@@ -234,6 +236,12 @@ class IntegratedInput:
 
 
 def run_integrated(args, capture):
+    if args.tray:
+        try:
+            from .tray import run_tray
+        except ImportError as error:
+            raise RuntimeError("Install tray dependencies with python -m pip install -r requirements-tray.txt"
+                               f" ({error})") from error
     recorder = None
     if args.live:
         from core.windows import windows_input
@@ -246,14 +254,17 @@ def run_integrated(args, capture):
     else:
         recorder = Recorder()
         session = InputController(recorder, clock_ms=lambda: monotonic_ns() // 1_000_000)
-    keys = _live_shortcuts() if args.live and not capture["preview"] else nullcontext()
+    keys = _live_shortcuts() if args.live and not capture["preview"] and not args.tray else nullcontext()
     with session as io, keys as poll, ThreadPoolExecutor(max_workers=1) as audio:
         app = IntegratedInput(io, live=args.live, romaji=args.romaji, recorder=recorder, poll=poll,
                               click=lambda: audio.submit(play_click), mute=args.mute,
                               dial_fingers=args.dial_fingers, dial_hold_ms=args.dial_hold_ms)
         with app.pointer.session(io):
             app.select(args.start)
-            camera.run(args.camera, args.frames, app=app, **capture)
+            if args.tray:
+                run_tray(app, args, capture)
+            else:
+                camera.run(args.camera, args.frames, app=app, **capture)
 
 
 if __name__ == "__main__":

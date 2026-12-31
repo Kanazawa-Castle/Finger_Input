@@ -8,7 +8,7 @@ from PIL import Image, ImageDraw, ImageFont
 from core.keyboard import CELLS, binary_value, is_fist
 from core.keyboard_dial import DIAL
 from .camera_preview import FONT, JP, PANEL_WIDTH, SMALL, _font
-from .keyboard_hands import LIVE_WIDTH, live_hands, reference
+from .keyboard_hands import LEFT_WIDTH, live_left_hand, reference
 from .keyboard_romaji import reading
 
 
@@ -34,6 +34,17 @@ SHORT = {"space": "SP", "backspace": "BS", "enter": "Ent", "delete": "Del",
 def layout(shape, assignments):
     labels = tuple(SHORT.get(key, (key or "-").upper()) for key in assignments)
     return reference(1, labels, shape, HEIGHT)
+
+
+def hand_guide(frame, decoder):
+    """The two rightmost panels, without the camera or typing history."""
+    assignments = tuple(decoder.key_for(code) for code in CELLS[1])
+    grid = layout(binary_value(frame), assignments)
+    current = live_left_hand(frame.left.fingers if frame.left else None, HEIGHT)
+    guide = Image.new("RGB", (PANEL_WIDTH + LEFT_WIDTH, HEIGHT))
+    guide.paste(grid)
+    guide.paste(current, (PANEL_WIDTH, 0))
+    return guide
 
 
 def status_text(frame, decoder, shape):
@@ -87,7 +98,7 @@ class KeyboardDisplay:
 
     def render(self, canvas, frame, decoder):
         width = canvas.shape[1] - PANEL_WIDTH
-        available = width - LIVE_WIDTH
+        available = width - LEFT_WIDTH
         compact = available < 640
         panel = Image.new("RGB", (max(available, 460 if compact else 640), HEIGHT), BACKGROUND)
         draw = ImageDraw.Draw(panel)
@@ -154,14 +165,9 @@ class KeyboardDisplay:
                 hint = extended
         draw.text((panel.width-15, 131), hint, font=SMALL, anchor="rm", fill=MUTED)
 
-        assignments = tuple(decoder.key_for(code) for code in CELLS[decoder.hands])
-        grid = layout(shape, assignments)
-        footer = Image.new("RGB", (panel.width + PANEL_WIDTH + LIVE_WIDTH, HEIGHT))
+        footer = Image.new("RGB", (panel.width + PANEL_WIDTH + LEFT_WIDTH, HEIGHT))
         footer.paste(panel)
-        footer.paste(grid, (panel.width, 0))
-        current = live_hands(frame.left.fingers if frame.left else None,
-                             frame.right.fingers if frame.right else None, HEIGHT)
-        footer.paste(current, (panel.width + PANEL_WIDTH, 0))
+        footer.paste(hand_guide(frame, decoder), (panel.width, 0))
         strip = cv2.cvtColor(np.asarray(footer), cv2.COLOR_RGB2BGR)
         if footer.width != canvas.shape[1]:
             strip = cv2.resize(strip, (canvas.shape[1], HEIGHT), interpolation=cv2.INTER_AREA)

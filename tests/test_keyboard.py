@@ -166,7 +166,7 @@ class TestKeyboardDecoder(unittest.TestCase):
         self.feed("01111")
         self.decoder.adjust_hold(-20)
         self.assertIsNone(self.decoder.candidate_key)
-        self.assertEqual(self.decoder.debounce_ms, 140)
+        self.assertEqual(self.decoder.debounce_ms, 90)
         self.decoder.adjust_hold(-500)
         self.assertEqual(self.decoder.debounce_ms, 80)
         self.decoder.adjust_hold(500)

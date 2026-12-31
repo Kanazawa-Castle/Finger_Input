@@ -6,12 +6,19 @@ import cv2
 import numpy as np
 from PIL import Image, ImageColor, ImageDraw, ImageFont
 
-from core.keyboard_dial import CENTERS, TRACKED
+from core.keyboard_dial import TRACKED
 from core.recognition import FINGERS
 from .camera_preview import BENT, FONT, JP, SMALL, _font
 from .keyboard_display import AMBER, BACKGROUND, CARD, GREEN, LIVE, MUTED, SHORT, TARGET_HINT
 
 WIDTH, HEIGHT = 1080, 698
+# Spread the tiles over a near semicircle without changing physical wrist travel.
+ARC_ANGLES = (76, 38, 0, -38, -76)
+ARC_RADIUS = 214
+GUIDE_TOP = 58
+GUIDE_BOTTOM = 440
+SIDE_INSET = 118
+LIFT_MS = 210
 GROUPS = ("濁音ほか", "子音Ⅰ", "母音", "子音Ⅱ", "編集") if JP else (
     "Other", "Cons. I", "Vowels", "Cons. II", "Edit")
 LABELS = {
@@ -27,7 +34,6 @@ STATUS = {
     "ready": ("傾けて選び、指を曲げる", "Tilt, then bend a finger"),
     "release": ("指を伸ばして次の入力へ", "Open hand for next key"),
     "drift": ("角度が変わりました。指を伸ばす", "Angle changed. Open hand"),
-    "range": ("手を中央に戻してください", "Return to center"),
     "unknown": ("指の判定を確認中", "Checking fingers"),
     "invalid": ("表の指だけを曲げてください", "Bend only the indicated fingers"),
     "empty": ("未割り当て", "Unassigned"),
@@ -45,15 +51,28 @@ def _text_mask(text, font, anchor):
     return mask, x, y
 
 
-def positions(group, elapsed):
-    """Keep the middle key over the selected square, including the two ends."""
-    t = min(1, max(0, elapsed / 210))
+def _labels(canvas):
+    def label(x, y, text, font=SMALL, color="white", anchor="mm"):
+        mask, dx, dy = _text_mask(text, font, anchor)
+        canvas.paste(color, (x+dx, y+dy, x+dx+mask.width, y+dy+mask.height), mask)
+    return label
+
+
+def positions(group, elapsed, *, compact=False, side=None):
+    """Keep the arc stationary. Shift the key row only where the screen ends."""
+    t = min(1, max(0, elapsed / LIFT_MS))
     lift = round(17 * (1 + 2.5*(t-1)**3 + 1.5*(t-1)**2))
-    boxes = [(round(368 + 317*sin(radians(deg))), round(548 - 317*cos(radians(deg))))
-             for deg in CENTERS]
+    base = 445 if compact else 487
+    boxes = [(round(368 + ARC_RADIUS*sin(radians(deg))), round(base - ARC_RADIUS*cos(radians(deg))))
+             for deg in ARC_ANGLES]
     x, y = boxes[group]
     boxes[group] = x, y - lift
-    top = min(cy - 39 for cx, cy in boxes if abs(cx - x) < 184)
+    # Leave room for the two outer keys, their half-width and a small gutter.
+    if side == "right":
+        x = min(x, 736 - SIDE_INSET - 151)
+    elif side == "left":
+        x = max(x, SIDE_INSET + 151)
+    top = min(cy - 39 for cx, cy in boxes if abs(cx - x) <= 184)
     # Keep the logical finger IDs, placing column 1 at the right edge.
     keys = [(x + (2-i)*59, top-71) for i in range(5)]
     return boxes, keys
@@ -66,9 +85,11 @@ class DialDisplay:
         self._dial = None
         self._angle = 0.0
         self._last_ms = 0
+        self._guide_key = None
+        self._guide = None
 
     def _display_angle(self, dial, now):
-        """Dampen tiny needle movements without delaying a turn or filtering input."""
+        """Smooth the preview's angle readout without filtering input."""
         delta = dial.angle - self._angle
         if dial is self._dial and abs(delta) < 4 and now >= self._last_ms:
             self._angle += delta * (1 - exp(-(now - self._last_ms) / 35))
@@ -88,17 +109,67 @@ class DialDisplay:
                     settings.decoder.set_dial_fingers(action)
                 return
 
+    def _selector(self, canvas, decoder, now, *, compact=False, side=None):
+        draw = ImageDraw.Draw(canvas)
+        label = _labels(canvas)
+        dial = decoder.dial
+        elapsed = now - dial.group_since_ms if dial.group_since_ms is not None else LIFT_MS
+        boxes, keys = positions(dial.group, elapsed, compact=compact, side=side)
+        caption = SMALL if compact else TINY
+        for i, (x, y) in enumerate(boxes):
+            active = i == dial.group
+            size = 39 if active else 37
+            draw.rounded_rectangle((x-size, y-size, x+size, y+size), 9,
+                                   fill="white" if active else "#181818", outline="#707070")
+            color = "#090909" if active else "#f5f5f5"
+            label(x, y-10, f"{i+1:02}", KEY_FONT, color)
+            label(x, y+17, GROUPS[i], caption, color)
+        for i, (x, y) in enumerate(keys):
+            code = (f"{dial.group+1:02}", str(i+1))
+            key = decoder.key_for(code)
+            text = SHORT.get(key, key or "-")
+            if JP and key in ("left", "right"):
+                text = "←" if key == "left" else "→"
+            hit = decoder.confirmed_code == code
+            pending = decoder.candidate_code == code
+            # Keep finger names inside each tile so they stay legible over any app.
+            draw.rounded_rectangle((x-27, y-26, x+27, y+46), 8, fill="white" if hit else "#222222",
+                                   outline="white" if pending else "#777777", width=2 if pending else 1)
+            label(x, y-1, text, KEY_FONT if len(text) == 1 else FONT, "#090909" if hit else "#c0c0c0")
+            label(x, y+30, LABELS[decoder.dial_fingers][i], TINY, "#222222" if hit else "#dedede")
+
+    def guide(self, frame, decoder, *, side=None):
+        """Draw the selector alone. Never resize, convert or display the camera frame."""
+        dial = decoder.dial
+        hint = STATUS[dial.status][0 if JP else 1] if (
+            not decoder.armed or dial.status in ("drift", "unknown", "invalid")) else None
+        # After the lift animation, wrist jitter alone does not change the
+        # needle-free guide. Reuse its pixels until a visible property changes.
+        moving = dial.group_since_ms is not None and frame.timestamp_ms - dial.group_since_ms < LIFT_MS
+        row = f"{dial.group+1:02}"
+        keys = tuple(decoder.key_for((row, str(i))) for i in range(1, 6))
+        state = (side, row, keys, decoder.dial_fingers, decoder.candidate_code, decoder.confirmed_code, hint)
+        if not moving and self._guide_key == state:
+            return self._guide
+        canvas = Image.new("RGBA", (736, GUIDE_BOTTOM))
+        self._selector(canvas, decoder, frame.timestamp_ms, compact=True, side=side)
+        if hint:
+            ImageDraw.Draw(canvas).rounded_rectangle((211, 358, 525, 404), 20, fill="#242424")
+            _labels(canvas)(368, 381, hint, FONT, "white")
+        left = SIDE_INSET if side == "left" else 0
+        right = 736 - SIDE_INSET if side == "right" else 736
+        self._guide_key = None if moving else state
+        self._guide = canvas.crop((left, GUIDE_TOP, right, GUIDE_BOTTOM))
+        return self._guide
+
     def render(self, image, frame, decoder, display, width, height):
         canvas = Image.new("RGB", (WIDTH, HEIGHT), BACKGROUND)
         draw = ImageDraw.Draw(canvas)
         dial = decoder.dial
         now = frame.timestamp_ms
 
-        def label(x, y, text, font=SMALL, color="white", anchor="mm"):
-            mask, dx, dy = _text_mask(text, font, anchor)
-            canvas.paste(color, (x+dx, y+dy, x+dx+mask.width, y+dy+mask.height), mask)
+        label = _labels(canvas)
 
-        draw.rectangle((0, 66, 735, 629), fill="#090909")
         draw.line((0, 65, WIDTH, 65), fill=CARD)
         draw.line((736, 0, 736, HEIGHT), fill=CARD)
         draw.line((0, 630, 736, 630), fill=CARD)
@@ -114,35 +185,8 @@ class DialDisplay:
             draw.rounded_rectangle(box, 7, fill=AMBER if selected else CARD)
             label((box[0]+box[2])//2, 33, name, color=BACKGROUND if selected else "white")
 
-        elapsed = now - dial.group_since_ms if dial.group_since_ms is not None else 210
-        boxes, keys = positions(dial.group, elapsed)
+        self._selector(canvas, decoder, now)
         shown = self._display_angle(dial, now)
-        angle = radians(shown)
-        draw.line((368, 548, 368+245*sin(angle), 548-245*cos(angle)), fill="#f4f4f4", width=2)
-        for i, (x, y) in enumerate(boxes):
-            active = i == dial.group
-            size = 39 if active else 37
-            draw.rounded_rectangle((x-size, y-size, x+size, y+size), 9,
-                                   fill="white" if active else "#101010", outline="white" if active else "#737373")
-            color = "#090909" if active else "#f5f5f5"
-            label(x, y-10, f"{i+1:02}", KEY_FONT, color)
-            label(x, y+17, GROUPS[i], TINY, color)
-        cx, cy = boxes[dial.group]
-        draw.line((cx, keys[2][1]+51, cx, cy-45), fill="#878787")
-        for i, (x, y) in enumerate(keys):
-            code = (f"{dial.group+1:02}", str(i+1))
-            key = decoder.key_for(code)
-            text = SHORT.get(key, key or "-")
-            if JP and key in ("left", "right"):
-                text = "←" if key == "left" else "→"
-            hit = decoder.confirmed_code == code
-            pending = decoder.candidate_code == code
-            draw.rounded_rectangle((x-26, y-26, x+26, y+26), 8, fill="white" if hit else "#121212",
-                                   outline="white" if hit or pending else "#484848")
-            label(x, y-1, text, KEY_FONT if len(text) == 1 else FONT, "#090909" if hit else "#9e9e9e")
-            label(x, y+39, LABELS[decoder.dial_fingers][i], TINY, "white" if hit else "#a6a6a6")
-
-        draw.rounded_rectangle((325, 527, 411, 569), 21, fill="#090909", outline="#828282")
         number = round(shown)
         label(368, 548, f"{number:+d}°" if number else "0°", FONT, "#fafafa")
         label(65, 600, "左に傾ける" if JP else "Tilt left", TINY, "#c0c0c0")

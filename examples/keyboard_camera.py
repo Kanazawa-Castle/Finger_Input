@@ -97,6 +97,8 @@ def preview(args, io, *, trial=None, settings_path=PREFERENCE):
                         if display.sound:
                             audio.submit(play_click)
                         print(f"[KEY CONFIRMED] {confirmed}", flush=True)
+                elif not ready:
+                    decoder.tracking_lost(frame.timestamp_ms)
                 else:
                     decoder.reset()
 

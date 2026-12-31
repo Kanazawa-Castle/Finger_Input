@@ -8,7 +8,8 @@ from string import ascii_lowercase, digits
 
 from core.hand_state import HandFrame, HandState
 from core.input_controller import InputController
-from core.keyboard_dial import BENDS, CENTER_MS, CODES, DIAL, GAP_MS, HOLD_MS, LeftDial, palm_angle
+from core.keyboard_dial import (BENDS, CENTER_MS, CODES, DIAL, GAP_MS, HOLD_MS,
+                                TRACKING_GRACE_MS, LeftDial, palm_angle)
 from core.keyboard_fingers import refine_fingers
 from core.recognition import FINGERS
 
@@ -115,7 +116,7 @@ class FistEnter:
 class KeyboardDecoder:
     """Use one instance per keyboard session, fed only READY frames."""
 
-    def __init__(self, *, hands: Layout = 1, debounce_ms: int = 160, arm_ms: int | None = None,
+    def __init__(self, *, hands: Layout = 1, debounce_ms: int = 110, arm_ms: int | None = None,
                  dial_fingers: int = 5, dial_hold_ms: int = HOLD_MS, romaji: bool = False,
                  left_only: bool = False):
         if debounce_ms < 0:
@@ -193,17 +194,28 @@ class KeyboardDecoder:
         return self.key_for(self.candidate_code) if self.candidate_code else None
 
     def reset(self, *, keep_center: bool = False) -> None:
-        """On focus changes keep only the calibrated angle, never an input."""
-        center = self.dial.zero if keep_center and self.hands == DIAL else None
-        self.armed = self.hands != DIAL or center is not None
+        """On focus changes keep dial orientation, never an unconfirmed input."""
+        previous = self.dial if keep_center and self.hands == DIAL else None
+        self._resume_until_ms = None
         self.start_since_ms: int | None = None
         self.enter = FistEnter()
         self.dial = LeftDial()
-        self.dial.zero = center
+        if previous is not None and previous.zero is not None:
+            self.dial.resume_from(previous)
+        self.armed = self.hands != DIAL or self.dial.zero is not None
         self.recognized_frame: HandFrame | None = None
         self.confirmed_code: PoseCode | None = None
         self.last_frame_id: int | None = None
         self._clear_candidate()
+
+    def tracking_lost(self, now: int) -> None:
+        """Cancel a pending key immediately, but bridge a brief loss of the palm."""
+        if self.dial.zero is not None and self.recognized_frame is not None:
+            until = self.recognized_frame.timestamp_ms + TRACKING_GRACE_MS
+            self.reset(keep_center=True)
+            self._resume_until_ms = until
+        if self._resume_until_ms is None or now > self._resume_until_ms:
+            self.reset()
 
     def _clear_candidate(self) -> None:
         self.candidate_code: PoseCode | None = None
@@ -284,12 +296,15 @@ class KeyboardDecoder:
         if ((left_only and frame.left is None)
                 or (frame.left is not None and frame.left.tracking_reset)
                 or (frame.right is not None and frame.right.tracking_reset)):
-            self.reset()
+            self.tracking_lost(frame.timestamp_ms)
             return None
 
         # The shared camera trial skips callbacks on tracking loss or reset.
         if self.last_frame_id is not None and frame.frame_id != self.last_frame_id + 1:
+            self.tracking_lost(frame.timestamp_ms)
+        if self._resume_until_ms is not None and frame.timestamp_ms > self._resume_until_ms:
             self.reset()
+        self._resume_until_ms = None
         self.last_frame_id = frame.frame_id
         frame = replace(frame, left=refine_fingers(frame.left, aspect),
                         right=refine_fingers(frame.right, aspect))

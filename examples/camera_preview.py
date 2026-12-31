@@ -514,6 +514,8 @@ def main(mode=None):
         if mode == "integrated":
             from .keyboard_camera import add_dial_options
             add_dial_options(parser)
+            parser.add_argument("--tray", action="store_true",
+                                help="Show the compact Windows tray guide instead of the camera")
             parser.add_argument("--romaji", action="store_true", help="Use Japanese romaji input")
             parser.add_argument("--live", action="store_true", help="Enable Windows input (F12 stops)")
             parser.add_argument("--mute", action="store_true", help="Disable key sounds (V toggles sound)")
@@ -552,6 +554,10 @@ def main(mode=None):
         live = mode in ("mouse", "integrated") and args.live
         capture["preview"] = not live if args.preview is None else args.preview
         if mode == "integrated":
+            if args.tray:
+                if args.preview:
+                    parser.error("--tray and --preview cannot be combined")
+                capture["preview"] = False
             from .integrated import run_integrated
             run_integrated(args, capture)
             return

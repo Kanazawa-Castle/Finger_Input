@@ -68,9 +68,9 @@ class IntegratedTests(unittest.TestCase):
             window.return_value = None
             self.feed(count=12)
             window.return_value = 100
-            self.feed(count=5)
+            self.feed(count=4)
             window.return_value = 200
-            self.feed(count=5)
+            self.feed(count=4)
             self.assertEqual(self.log.events, [])
             self.feed(count=5)
             self.assertEqual(self.log.events, [("key_press", "a"), ("key_release", "a")])
@@ -171,7 +171,7 @@ class IntegratedTests(unittest.TestCase):
 
     def test_same_frame_can_confirm_a_letter_and_click(self):
         self.app.select(1)
-        self.feed(self.peace, 5)
+        self.feed(self.peace, 4)
         self.feed(self.hold)
         self.assertFalse(self.log.events)
         self.feed(self.peace)
@@ -203,6 +203,48 @@ class IntegratedTests(unittest.TestCase):
         self.feed(None, 5)
         self.assertTrue(self.app.decoder.armed)
         self.click.assert_called_once_with()
+
+    def test_first_short_pose_after_startup(self):
+        self.app.select(1)
+        self.feed(count=6)
+        self.assertEqual(self.log.events, [("key_press", "a"), ("key_release", "a")])
+        self.app.select(2)
+        self.dial_hand()
+        self.feed(count=5)
+        self.assertTrue(self.app.decoder.armed)
+        self.dial_hand("10111")
+        self.feed(count=4)
+        self.assertEqual(self.log.events[-2:], [("key_press", "i"), ("key_release", "i")])
+
+    def test_short_tracking_loss_at_edge_keeps_center_but_restarts_hold(self):
+        from dataclasses import replace
+
+        self.app.select(2)
+        self.dial_hand()
+        self.feed(count=6)
+        self.dial_hand("10111")
+        points = list(self.left.landmarks)
+        points[9] = (.6, .4, 0)
+        bent = replace(self.left, landmarks=tuple(points))
+        self.left = bent
+        self.feed(count=3)
+        self.assertEqual(self.app.decoder.candidate_key, "z")
+        self.left = None
+        self.feed()
+        self.assertIsNone(self.app.decoder.candidate_key)
+        self.left = bent
+        self.feed(count=4)
+        self.assertFalse(self.log.events)
+        self.feed()
+        self.assertEqual(self.log.events, [("key_press", "z"), ("key_release", "z")])
+        self.left = None
+        self.feed(self.peace)
+        self.left = bent
+        self.feed(self.peace, 7)
+        self.assertEqual(len(self.log.events), 2)
+        self.left = None
+        self.feed(count=9)
+        self.assertFalse(self.app.decoder.armed)
 
     def test_dial_centers_before_focus_and_confirms_only_after_focus(self):
         self.app.live = True
@@ -241,7 +283,7 @@ class IntegratedTests(unittest.TestCase):
     def test_speed_and_sound_are_independent_of_mouse_settings(self):
         self.app.select(1)
         self.app.key(ord("+"))
-        self.assertEqual(self.app.decoder.debounce_ms, 140)
+        self.assertEqual(self.app.decoder.debounce_ms, 90)
         self.app.key(ord("v"))
         self.feed(count=9)
         self.assertEqual(self.log.events[0], ("key_press", "a"))
@@ -249,7 +291,7 @@ class IntegratedTests(unittest.TestCase):
         self.app.key(ord("v"))
         self.app.select(2)
         self.app.key(ord("-"))
-        self.assertEqual(self.app.decoder.dial_hold_ms, 110)
+        self.assertEqual(self.app.decoder.dial_hold_ms, 100)
         self.assertFalse(self.app.pointer.editing)
         self.app.key(ord("m"))
         self.assertTrue(self.app.pointer.editing)
