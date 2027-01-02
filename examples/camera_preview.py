@@ -512,10 +512,15 @@ def main(mode=None):
         parser.add_argument("--preview", action=argparse.BooleanOptionalAction,
                             help="Show camera and controls (on for tests, off for live input)")
         if mode == "integrated":
+            from .keyboard_camera import add_dial_options
+            add_dial_options(parser)
+            parser.add_argument("--tray", action="store_true",
+                                help="Show the compact Windows tray guide instead of the camera")
             parser.add_argument("--romaji", action="store_true", help="Use Japanese romaji input")
             parser.add_argument("--live", action="store_true", help="Enable Windows input (F12 stops)")
-            parser.add_argument("--start", type=int, choices=range(4), default=1,
-                                help="0 standby, 1 left, 2 grid, 3 dial; mouse active with all layouts")
+            parser.add_argument("--mute", action="store_true", help="Disable key sounds (V toggles sound)")
+            parser.add_argument("--start", type=int, choices=(0, 1, 2), default=1,
+                                help="0 standby, 1 left, 2 left dial; mouse active with both layouts")
         else:
             options = parser.add_mutually_exclusive_group()
             options.add_argument("--handler", help="Trusted local module:function accepting (frame, io)")
@@ -549,6 +554,10 @@ def main(mode=None):
         live = mode in ("mouse", "integrated") and args.live
         capture["preview"] = not live if args.preview is None else args.preview
         if mode == "integrated":
+            if args.tray:
+                if args.preview:
+                    parser.error("--tray and --preview cannot be combined")
+                capture["preview"] = False
             from .integrated import run_integrated
             run_integrated(args, capture)
             return

@@ -1,4 +1,4 @@
-"""Opt-in Windows session. No hooks are installed on import."""
+"""Opt-in Windows output and emergency stop. No hooks are installed on import."""
 from contextlib import contextmanager
 import sys
 from time import monotonic_ns
@@ -35,13 +35,11 @@ class _Windows:
 
 
 @contextmanager
-def windows_input():
+def watch_f12(controller: InputController):
+    """Stop the supplied session on F12 without creating any output devices."""
     if sys.platform != "win32":
         raise OSError("Windows required")
-    from pynput import keyboard, mouse
-
-    backend = _Windows(keyboard, mouse)
-    controller = InputController(backend, clock_ms=lambda: monotonic_ns() // 1_000_000)
+    from pynput import keyboard
 
     def on_press(key):
         if key == keyboard.Key.f12:
@@ -56,5 +54,17 @@ def windows_input():
                 if controller.state.running:
                     controller.emergency_stop()
 
-    with StopOnExit(on_press=on_press), controller:
+    with StopOnExit(on_press=on_press):
+        yield
+
+
+@contextmanager
+def windows_input():
+    if sys.platform != "win32":
+        raise OSError("Windows required")
+    from pynput import keyboard, mouse
+
+    backend = _Windows(keyboard, mouse)
+    controller = InputController(backend, clock_ms=lambda: monotonic_ns() // 1_000_000)
+    with watch_f12(controller), controller:
         yield controller

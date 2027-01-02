@@ -22,6 +22,10 @@ def _guard(mode):
             with self._lock:
                 if self.state.mode not in (mode, "combined") or not self._hands or not self.state.running:
                     return False
+                if self.state.mode == "combined":
+                    side = "left" if mode == "keyboard" else "right"
+                    if side not in self._hands:
+                        return False
                 try:
                     method(self, *args, **kwargs)
                 except BaseException:
@@ -104,6 +108,14 @@ class InputController:
                     self._state = replace(self.state, camera_connected=True)
 
             hands = {side for side in ("left", "right") if getattr(frame, side)}
+            if self.state.mode == "combined" and fresh and self.state.camera_connected is not False:
+                # A reset on one side must not cancel the other hand's gesture.
+                self._hands = {side for side in hands if not getattr(frame, side).tracking_reset}
+                if "left" not in self._hands:
+                    self._release_held("key")
+                if "right" not in self._hands:
+                    self._release_held("mouse")
+                return bool(self._hands) and self.state.running
             reset = any(getattr(frame, side).tracking_reset for side in hands)
             if (not fresh or self.state.camera_connected is False
                     or not hands or self._hands - hands or reset):
@@ -135,16 +147,24 @@ class InputController:
 
     def release_all(self):
         with self._lock:
-            errors = []
-            for token in reversed(list(self._held)):
-                try:
-                    self._release(*token)
-                except Exception as error:
-                    errors.append(error)
-            if errors:
-                self._state = replace(self.state, running=False, mode="standby",
-                                      emergency_stopped=True)
-                raise ExceptionGroup("Input release failed", errors)
+            self._release_held()
+
+    def _release_held(self, device=None):
+        """Called under the controller lock. On error release both devices."""
+        errors = []
+        for token in reversed(list(self._held)):
+            if device is not None and token[0] != device:
+                continue
+            try:
+                self._release(*token)
+            except Exception as error:
+                errors.append(error)
+        if errors:
+            self._state = replace(self.state, running=False, mode="standby",
+                                  emergency_stopped=True)
+            if device is not None:
+                self._release_held()
+            raise ExceptionGroup("Input release failed", errors)
 
     def _pulse(self, device, values):
         added = []

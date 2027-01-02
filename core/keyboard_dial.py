@@ -1,4 +1,4 @@
-"""Camera-independent right-hand dial geometry and gesture state."""
+"""Camera-independent left-hand dial geometry and gesture state."""
 from math import atan2, degrees, hypot, isfinite
 
 from .hand_state import HandState
@@ -14,13 +14,19 @@ BENDS = {
     5: (("thumb",), ("index",), ("middle",), ("ring",), ("pinky",)),
     3: (("index",), ("middle",), ("pinky",), ("index", "middle"), ("middle", "pinky")),
 }
-CENTERS = (-40, -20, 0, 20, 40)
-HOLD_MS = 110
-RELEASE_MS = 35
-GAP_MS = 90
-SETTLE_MS = 65
+# Indexed by group ID (01..05). On the left palm, the thumb side is on the right.
+CENTERS = (40, 20, 0, -20, -40)
+HOLD_MS = 80
+RELEASE_MS = 25
+GAP_MS = 100
+CENTER_MS = 90
+CENTER_TOLERANCE = 8
+# Allow two camera intervals even at 15 fps. This does not delay a stable key.
+SETTLE_MS = 140
 HYSTERESIS = 2
 DRIFT_LIMIT = 12
+EDGE_HOLD_MIN = 25
+TRACKING_GRACE_MS = 250
 
 
 def palm_angle(hand: HandState, aspect: float) -> float | None:
@@ -39,7 +45,7 @@ def relative(angle, zero):
     return (angle - zero + 180) % 360 - 180
 
 
-class RightDial:
+class LeftDial:
     def __init__(self):
         self.zero = None
         self.start_angle = None
@@ -55,21 +61,40 @@ class RightDial:
         self.gap_expired = False
         self.release_ms = None
         self.locked = False
+        self.pressed = ()
         self.status = "open"
 
-    def begin_drop(self):
-        """Suspend selection during a right-fist stroke, retaining the dial center."""
-        self.locked = True
-        self.bend_angle = self.release_ms = self.last_known_ms = None
-        self.bridging = False
-        self.status = "drop"
+    def resume_from(self, previous):
+        """Keep orientation and repeat protection, never a pending hold."""
+        self.zero = previous.zero
+        self.group = previous.group
+        self.angle = previous.angle
+        if previous.locked:
+            self._lock("release", previous.pressed)
+        else:
+            self.status = "ready"
 
-    def _calibrate(self, angle, bent, now, arm_ms):
-        if bent != ():
+    def _lock(self, status, pressed=()):
+        self.locked = True
+        self.pressed = pressed
+        self.release_ms = None
+        self.status = status
+
+    def confirm(self):
+        self._lock("release", self.last_bent)
+
+    def begin_drop(self):
+        """Suspend selection during a left-fist stroke, retaining the dial center."""
+        self._lock("drop")
+        self.bend_angle = self.last_known_ms = None
+        self.bridging = False
+
+    def _calibrate(self, angle, opened, now, arm_ms):
+        if not opened:
             self.start_ms = None
             self.status = "open"
             return
-        if self.start_ms is None or abs(relative(angle, self.start_angle)) > 6:
+        if self.start_ms is None or abs(relative(angle, self.start_angle)) > CENTER_TOLERANCE:
             self.start_ms, self.start_angle = now, angle
         self.status = "calibrating"
         if now - self.start_ms >= arm_ms:
@@ -100,39 +125,54 @@ class RightDial:
             if bent is None:
                 self.last_known_ms = None
             self.bend_angle = None
-            self.start_ms = None
         return bent
 
     def update(self, angle, fingers, count, now, arm_ms):
         """Follow quick turns at bend onset, then lock the group until release."""
-        bent = self._read_fingers(fingers, count, now)
         if self.zero is None:
-            if self.bridging and self.start_ms is not None and abs(relative(angle, self.start_angle)) <= 6:
-                self.status = "unknown"
-                return None
-            self._calibrate(angle, bent, now, arm_ms)
+            # One hidden joint need not block centering. Never calibrate on a
+            # known bend or turn an incomplete reading into a key selection.
+            values = [getattr(fingers, name) for name in TRACKED[count]]
+            opened = False not in values and values.count(None) <= 1
+            self._calibrate(angle, opened, now, arm_ms)
             return None
 
+        bent = self._read_fingers(fingers, count, now)
         raw = relative(angle, self.zero)
+        # The dial has physical stops, not a wraparound. Near the atan2 seam
+        # stay on the side we approached even if the measured sign flickers.
+        if abs(raw) >= 160 and self.group in (0, 4):
+            raw = 180 if self.group == 0 else -180
         self.angle = max(-50, min(50, raw))
-        if abs(raw) > 55:
-            self.locked = True
-            self.release_ms = None
-            self.status = "range"
-            return None
-        if bent == ():
+        # Once an end is selected, tolerate a slight inward turn during a bend.
+        on_edge = ((self.group == 0 and raw >= EDGE_HOLD_MIN)
+                   or (self.group == len(CENTERS) - 1 and raw <= -EDGE_HOLD_MIN))
+        opened = bent == ()
+        if bent is None:
+            visible = [getattr(fingers, name) for name in TRACKED[count]]
+            if False not in visible and visible.count(None) == 1:
+                # Release only if every finger used for the last key is visibly open.
+                opened = bool(self.pressed) and all(getattr(fingers, name) is True
+                                                    for name in self.pressed)
+                if not opened and not (on_edge and self.bridging and self.last_bent):
+                    self._rotate(now)
+        if opened:
             self.bend_angle = None
             self._rotate(now)
             if self.release_ms is None:
                 self.release_ms = now
             if now - self.release_ms >= RELEASE_MS:
                 self.locked = False
+                self.pressed = ()
             self.status = "release" if self.locked else "ready"
             return None
 
-        # The next bend can itself be the first sample after the release interval.
-        if self.release_ms is not None and bent is not None and now - self.release_ms >= RELEASE_MS:
-            self.locked = False
+        # One open frame suffices between distinct poses. Debounce same-pose repeats.
+        if self.release_ms is not None and bent is not None:
+            changed = self.pressed and bent != self.pressed and bent in BENDS[count]
+            if changed or now - self.release_ms >= RELEASE_MS:
+                self.locked = False
+                self.pressed = ()
         self.release_ms = None
         if self.locked:
             self.status = "release"
@@ -140,15 +180,15 @@ class RightDial:
         if bent is None:
             self.status = "unknown"
             return None
-        if self.bend_angle is None or now - self.bend_ms <= SETTLE_MS:
+        if self.bend_angle is None or now - self.bend_ms <= SETTLE_MS or abs(raw) >= CENTERS[0]:
             if self.bend_angle is None:
                 self.bend_ms = now
-            self._rotate(now)
+            if not on_edge:
+                self._rotate(now)
             self.bend_angle = self.angle
-        if (abs(self.angle - self.bend_angle) > DRIFT_LIMIT
-                or abs(self.angle - CENTERS[self.group]) > 10 + DRIFT_LIMIT):
-            self.locked = True
-            self.status = "drift"
+        if not on_edge and (abs(self.angle - self.bend_angle) > DRIFT_LIMIT
+                            or abs(self.angle - CENTERS[self.group]) > 10 + DRIFT_LIMIT):
+            self._lock("drift")
             return None
         if bent not in BENDS[count]:
             self.status = "invalid"

@@ -1,0 +1,3 @@
+# Optional Windows tray and compact guide for examples.integrated --tray
+-r requirements-dev.txt
+PySide6-Essentials==6.12.1
