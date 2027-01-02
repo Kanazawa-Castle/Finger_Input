@@ -20,6 +20,8 @@ def _guard(mode):
         @wraps(method)
         def run(self, *args, **kwargs):
             with self._lock:
+                if mode == "keyboard" and self.mouse_only_frame:
+                    return False
                 if self.state.mode not in (mode, "combined") or not self._hands or not self.state.running:
                     return False
                 try:
@@ -41,6 +43,7 @@ class InputController:
         self._lock = RLock()
         self._held = {}
         self._hands = set()
+        self._mouse_only_frame = False
         self._last_frame_id = -1
         self._last_timestamp_ms = -1
         self._clock_ms = clock_ms
@@ -50,6 +53,10 @@ class InputController:
     @property
     def state(self) -> SystemState:
         return self._state
+
+    @property
+    def mouse_only_frame(self) -> bool:
+        return self._mouse_only_frame
 
     def __enter__(self):
         return self
@@ -105,8 +112,22 @@ class InputController:
 
             hands = {side for side in ("left", "right") if getattr(frame, side)}
             reset = any(getattr(frame, side).tracking_reset for side in hands)
-            if (not fresh or self.state.camera_connected is False
-                    or not hands or self._hands - hands or reset):
+            self._mouse_only_frame = False
+            if not fresh or self.state.camera_connected is False or not hands:
+                self._hands.clear()
+                self.release_all()
+                return False
+            if self._hands - hands or reset:
+                # Keep feeding the mouse handler without skipping the transition
+                # frame. It still decides whether contact warrants a drop.
+                if (self.state.mode == "combined" and self.state.running
+                        and "right" in self._hands and frame.right is not None
+                        and frame.right.tracking_reset is False
+                        and ("mouse", "left") in self._held):
+                    self._hands = hands
+                    self._mouse_only_frame = True
+                    self._release_held(keep=("mouse", "left"))
+                    return True
                 self._hands.clear()
                 self.release_all()
                 return False
@@ -135,16 +156,26 @@ class InputController:
 
     def release_all(self):
         with self._lock:
-            errors = []
-            for token in reversed(list(self._held)):
+            self._release_held()
+
+    def _release_held(self, *, keep=None):
+        errors = []
+        for token in reversed(list(self._held)):
+            if token == keep:
+                continue
+            try:
+                self._release(*token)
+            except Exception as error:
+                errors.append(error)
+        if errors:
+            self._state = replace(self.state, running=False, mode="standby",
+                                  emergency_stopped=True)
+            if keep is not None:
                 try:
-                    self._release(*token)
+                    self._release(*keep)
                 except Exception as error:
                     errors.append(error)
-            if errors:
-                self._state = replace(self.state, running=False, mode="standby",
-                                      emergency_stopped=True)
-                raise ExceptionGroup("Input release failed", errors)
+            raise ExceptionGroup("Input release failed", errors)
 
     def _pulse(self, device, values):
         added = []

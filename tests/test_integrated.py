@@ -1,4 +1,6 @@
 import unittest
+from dataclasses import replace
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import numpy as np
@@ -6,6 +8,7 @@ import numpy as np
 from core.hand_state import FingerContacts, FingerState, HandState
 from core.input_controller import InputController, Recorder
 from core.mock_data import MockFrames
+from core.recognition import HandTracker
 from examples import camera_preview as camera
 from examples.integrated import IntegratedInput, _live_shortcuts
 
@@ -162,6 +165,94 @@ class IntegratedTests(unittest.TestCase):
         self.assertEqual(self.log.events, [
             ("mouse_press", "left"), ("mouse_release", "left"),
             ("key_press", "a"), ("key_release", "a")])
+
+    def test_pointer_moves_on_letter_confirmation_frame(self):
+        self.app.select(1)
+        moving = HandState("right", self.peace.fingers, movement_delta=(.08, 0))
+        self.feed(moving, 9)
+        self.app.pointer.cursor.tick(finish=True)
+        self.log.events.clear()
+        with self.app.pointer.cursor.lock:
+            self.feed(moving)
+            self.app.pointer.cursor.tick(finish=True)
+        self.assertIn("mouse_move", [event[0] for event in self.log.events])
+        self.assertEqual([event for event in self.log.events if event[0].startswith("key_")],
+                         [("key_press", "a"), ("key_release", "a")])
+
+    def start_drag(self):
+        self.app.select(1)
+        self.feed(self.peace, 3)
+        self.feed(self.hold, 6)
+        dragging = HandState("right", finger_contacts=self.hold.finger_contacts,
+                             movement_delta=(.04, 0))
+        self.feed(dragging)
+        self.assertEqual(self.app.status, "DRAG")
+        return dragging
+
+    def test_right_drag_survives_left_loss_and_return_until_drop(self):
+        dragging = self.start_drag()
+        left = self.left
+        self.left = None
+        self.feed(dragging)
+        self.assertEqual(self.app.status, "DRAG")
+        self.feed(dragging, 5)
+        self.left = left
+        self.feed(dragging)
+        self.assertEqual(self.app.status, "DRAG")
+        self.assertNotIn(("mouse_release", "left"), self.log.events)
+        self.feed(self.peace)
+        self.assertEqual(self.app.status, "DROP")
+        self.assertEqual([event for event in self.log.events
+                          if event[0] in ("mouse_press", "mouse_release")],
+                         [("mouse_press", "left"), ("mouse_release", "left")])
+
+    def test_drop_on_left_loss_frame(self):
+        self.start_drag()
+        self.left = None
+        self.feed(self.peace)
+        self.assertEqual(self.app.status, "DROP")
+        self.assertEqual(self.log.events.count(("mouse_release", "left")), 1)
+
+    def test_right_loss_after_left_loss_stops_drag(self):
+        dragging = self.start_drag()
+        self.left = None
+        self.feed(dragging)
+        self.feed(None)
+        self.assertEqual(self.app.status, "WAIT")
+        self.assertEqual(self.log.events.count(("mouse_release", "left")), 1)
+
+    def test_drag_follows_physical_right_hand_through_label_flicker(self):
+        tracker = HandTracker()
+        self.app.select(1)
+
+        def send(t, detections, pinch):
+            result = SimpleNamespace(
+                handedness=[[SimpleNamespace(category_name=label, score=.95)]
+                            for label, x in detections],
+                hand_landmarks=[[SimpleNamespace(x=x, y=.5, z=0)] * 21
+                                for label, x in detections],
+                hand_world_landmarks=[])
+            frame = tracker.convert(result, t)
+            if frame.right:
+                # Isolate identity tracking from the pinch classifier.
+                pose = self.hold if pinch else self.peace
+                frame = replace(frame, right=replace(frame.right, fingers=pose.fingers,
+                                                     finger_contacts=pose.finger_contacts))
+            self.app.process(frame, 16/9)
+
+        for i in range(9):
+            send(i*33, [("Left", .2), ("Right", .7)], i >= 3)
+        send(297, [("Left", .2), ("Right", .75)], True)
+        self.assertEqual(self.app.status, "DRAG")
+        send(330, [("Right", .2), ("Left", .78)], True)
+        send(363, [("Left", .81)], True)
+        self.assertEqual(self.app.status, "DRAG")
+        self.assertNotIn(("mouse_release", "left"), self.log.events)
+        send(396, [("Right", .2), ("Right", .84)], True)
+        self.assertEqual(self.app.status, "DRAG")
+        send(429, [("Right", .2)], True)
+        self.assertEqual(self.app.status, "WAIT")
+        self.assertEqual(self.log.events.count(("mouse_release", "left")), 1)
 
     def test_grid_enter_does_not_move_pointer_then_right_hand_can_point(self):
         self.app.select(2)

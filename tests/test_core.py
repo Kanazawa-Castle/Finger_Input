@@ -93,6 +93,34 @@ class TestCore(unittest.TestCase):
         self.assertFalse(self.io.update(self.frames.next(**self.both), camera_connected=False))
         self.assertEqual(self.log.events[-1], ("mouse_release", "right"))
 
+    def test_combined_left_loss_keeps_only_left_button_until_stop(self):
+        self.activate("combined")
+        self.io.mouse_press("left")
+        self.io.key_press("ctrl")
+        self.assertTrue(self.io.update(self.frames.next(right=self.right)))
+        self.assertTrue(self.io.mouse_only_frame)
+        self.assertEqual(self.log.events[-1], ("key_release", "ctrl"))
+        self.assertFalse(self.io.key_tap("a"))
+        self.assertTrue(self.io.mouse_move(1, 2))
+        self.assertTrue(self.io.update(self.frames.next(right=self.right)))
+        self.assertFalse(self.io.mouse_only_frame)
+        self.io.emergency_stop()
+        self.assertEqual(self.log.events[-1], ("mouse_release", "left"))
+
+    def test_combined_right_reset_overrides_left_loss(self):
+        self.activate("combined")
+        self.io.mouse_press("left")
+        reset = replace(self.right, tracking_reset=True)
+        self.assertFalse(self.io.update(self.frames.next(right=reset)))
+        self.assertEqual(self.log.events[-1], ("mouse_release", "left"))
+
+    def test_combined_disconnect_overrides_left_loss(self):
+        self.activate("combined")
+        self.io.mouse_press("left")
+        frame = self.frames.next(right=self.right)
+        self.assertFalse(self.io.update(frame, camera_connected=False))
+        self.assertEqual(self.log.events[-1], ("mouse_release", "left"))
+
     def test_replay_after_disconnect(self):
         self.activate("mouse")
         old = self.frames.previous

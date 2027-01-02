@@ -122,6 +122,10 @@ class IntegratedInput:
                     self.decoder.reset()
                 return
             # Left-hand typing and right-hand pointing share the same frame.
+            if self.io.mouse_only_frame:
+                self.decoder.reset()
+                self.status = self.pointer.handle(frame, self.io)
+                return
             # Grid layout needs the refined left hand before dispatching motion.
             if self.choice != 2:
                 self.status = self.pointer.handle(frame, self.io)
