@@ -20,10 +20,12 @@ def _guard(mode):
         @wraps(method)
         def run(self, *args, **kwargs):
             with self._lock:
-                if mode == "keyboard" and self.mouse_only_frame:
-                    return False
                 if self.state.mode not in (mode, "combined") or not self._hands or not self.state.running:
                     return False
+                if self.state.mode == "combined":
+                    side = "left" if mode == "keyboard" else "right"
+                    if side not in self._hands:
+                        return False
                 try:
                     method(self, *args, **kwargs)
                 except BaseException:
@@ -110,24 +112,25 @@ class InputController:
                 if camera_connected is True and self.state.camera_connected is not True:
                     self._state = replace(self.state, camera_connected=True)
 
-            hands = {side for side in ("left", "right") if getattr(frame, side)}
-            reset = any(getattr(frame, side).tracking_reset for side in hands)
             self._mouse_only_frame = False
-            if not fresh or self.state.camera_connected is False or not hands:
-                self._hands.clear()
-                self.release_all()
-                return False
-            if self._hands - hands or reset:
-                # Keep feeding the mouse handler without skipping the transition
-                # frame. It still decides whether contact warrants a drop.
-                if (self.state.mode == "combined" and self.state.running
-                        and "right" in self._hands and frame.right is not None
-                        and frame.right.tracking_reset is False
-                        and ("mouse", "left") in self._held):
-                    self._hands = hands
-                    self._mouse_only_frame = True
-                    self._release_held(keep=("mouse", "left"))
-                    return True
+            hands = {side for side in ("left", "right") if getattr(frame, side)}
+            if self.state.mode == "combined" and fresh and self.state.camera_connected is not False:
+                # A reset on one side must not cancel the other hand's gesture.
+                previous = self._hands
+                self._hands = {side for side in hands if not getattr(frame, side).tracking_reset}
+                self._mouse_only_frame = (
+                    "right" in previous and self._hands == {"right"}
+                    and ("left" in previous or frame.left is not None)
+                    and ("mouse", "left") in self._held
+                )
+                if "left" not in self._hands:
+                    self._release_held("key")
+                if "right" not in self._hands:
+                    self._release_held("mouse")
+                return bool(self._hands) and self.state.running
+            reset = any(getattr(frame, side).tracking_reset for side in hands)
+            if (not fresh or self.state.camera_connected is False
+                    or not hands or self._hands - hands or reset):
                 self._hands.clear()
                 self.release_all()
                 return False
@@ -158,10 +161,11 @@ class InputController:
         with self._lock:
             self._release_held()
 
-    def _release_held(self, *, keep=None):
+    def _release_held(self, device=None):
+        """Called under the controller lock. On error release both devices."""
         errors = []
         for token in reversed(list(self._held)):
-            if token == keep:
+            if device is not None and token[0] != device:
                 continue
             try:
                 self._release(*token)
@@ -170,11 +174,8 @@ class InputController:
         if errors:
             self._state = replace(self.state, running=False, mode="standby",
                                   emergency_stopped=True)
-            if keep is not None:
-                try:
-                    self._release(*keep)
-                except Exception as error:
-                    errors.append(error)
+            if device is not None:
+                self._release_held()
             raise ExceptionGroup("Input release failed", errors)
 
     def _pulse(self, device, values):

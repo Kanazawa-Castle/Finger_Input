@@ -1,5 +1,7 @@
-"""One camera, tracker and input controller for the three keyboard layouts and mouse."""
+"""One camera, tracker and input controller for left-hand typing and mouse."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
+from dataclasses import replace
 from functools import lru_cache
 from time import monotonic_ns
 
@@ -8,42 +10,45 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from core.input_controller import InputController, Recorder
-from core.keyboard import KeyboardDecoder, TWO_HAND_SHAPES, full_bits
-from core.keyboard_dial import DIAL
+from core.keyboard import KeyboardDecoder
+from core.keyboard_dial import DIAL, HOLD_MS
 from . import camera_preview as camera
 from .keyboard_camera import _external_window
 from .keyboard_dial import DialDisplay
 from .keyboard_display import HEIGHT, KeyboardDisplay
 from .keyboard_settings import KeyboardSettings
+from .keyboard_sound import play_click
 from .mouse_settings import MouseSettings
 
-LABELS = ("Standby", "Left", "Grid", "Dial")
-LAYOUTS = {1: 1, 2: 2, 3: DIAL}
+LAYOUTS = {1: 1, 2: DIAL}
+LABELS = {0: "Standby", 1: "Left", 2: "Left dial"}
+BUTTONS = (*LABELS, "mouse")
 
 
 @lru_cache(maxsize=16)
 def _mode_bar(width, choice, live, status):
     bar = Image.new("RGB", (width, 46), "#10161f")
     draw = ImageDraw.Draw(bar)
-    labels = ("待機", "左手", "両手", "ダイヤル") if camera.JP else LABELS
+    labels = {0: "待機", 1: "片手", 2: "左手ダイヤル"} if camera.JP else LABELS
     label = ("実入力  F12 停止" if live else "記録のみ  Q 終了") if camera.JP else (
         "LIVE  F12 stop" if live else "TEST  Q exit")
     draw.text((16, 23), label, anchor="lm", font=camera.SMALL,
               fill="#ff8181" if live else "#72e3c2")
-    step = (width - 160) / 5
-    for i, name in enumerate((*labels, status)):
+    step = (width - 160) / len(BUTTONS)
+    for i, action in enumerate(BUTTONS):
+        title = f"M  {status}" if action == "mouse" else f"{action}  {labels[action]}"
         x = 150 + i * step
-        active = i == choice
+        active = action == choice
         draw.rounded_rectangle((x, 6, x+step-6, 40), radius=8,
                                fill="#72e3c2" if active else "#222e3a")
-        draw.text((x+step/2-3, 23), f"{i}  {name}" if i < 4 else f"M  {status}", anchor="mm", font=camera.SMALL,
+        draw.text((x+step/2-3, 23), title, anchor="mm", font=camera.SMALL,
                   fill="#10161f" if active else "#e5edf8")
     return cv2.cvtColor(np.asarray(bar), cv2.COLOR_RGB2BGR)
 
 
 @contextmanager
 def _live_shortcuts():
-    """Reserve F6 through F9 only during a windowless Windows session."""
+    """Reserve F6, F7 and F8 on the thread that polls for mode changes."""
     from ctypes import byref, windll, wintypes
 
     user = windll.user32
@@ -59,7 +64,7 @@ def _live_shortcuts():
         return selected
 
     try:
-        for index in range(4):
+        for index in LABELS:
             if not user.RegisterHotKey(None, index + 1, 0x4000, 0x75 + index):
                 raise RuntimeError(f"F{6+index} is unavailable. Use --preview instead.")
             registered.append(index + 1)
@@ -70,15 +75,20 @@ def _live_shortcuts():
 
 
 class IntegratedInput:
-    def __init__(self, io, *, live=False, romaji=False, recorder=None, poll=None):
+    def __init__(self, io, *, live=False, romaji=False, recorder=None, poll=None, click=None, mute=False,
+                 dial_fingers=5, dial_hold_ms=HOLD_MS):
         self.io = io
         self.live = live
         self.recorder = recorder
         self.poll = poll
-        self.decoder = KeyboardDecoder(romaji=romaji)
+        self.decoder = KeyboardDecoder(romaji=romaji, left_only=True, dial_fingers=dial_fingers,
+                                       dial_hold_ms=dial_hold_ms)
         self.keyboard = KeyboardSettings(self.decoder)
         self.pointer = MouseSettings()
         self.display = KeyboardDisplay(live=live, romaji=romaji)
+        self.click = click
+        self.display.sound_key = "V"
+        self.display.sound = not mute
         self.dial = DialDisplay()
         self.bar_bounds = None
         self.target = None
@@ -87,7 +97,7 @@ class IntegratedInput:
         self.ready = False
 
     def select(self, choice):
-        if choice not in range(4):
+        if choice not in LABELS:
             raise ValueError("Unknown input mode")
         with self.pointer.cursor.lock:
             self.pointer.pause()
@@ -118,42 +128,29 @@ class IntegratedInput:
             if not self.choice or not self.ready or self.keyboard.editing or self.pointer.editing:
                 self.pointer.pause()
                 self.status = "WAIT"
-                if self.decoder.last_frame_id is not None:
+                if not self.ready and self.choice and not self.keyboard.editing and not self.pointer.editing:
+                    self.decoder.tracking_lost(frame.timestamp_ms)
+                elif self.decoder.last_frame_id is not None:
                     self.decoder.reset()
                 return
-            # Left-hand typing and right-hand pointing share the same frame.
-            if self.io.mouse_only_frame:
-                self.decoder.reset()
-                self.status = self.pointer.handle(frame, self.io)
-                return
-            # Grid layout needs the refined left hand before dispatching motion.
-            if self.choice != 2:
-                self.status = self.pointer.handle(frame, self.io)
+            self.status = self.pointer.handle(frame, self.io)
         self._keyboard(frame, aspect)
-        if self.choice == 2:
-            effective = self.decoder.recognized_frame or frame
-            with self.pointer.cursor.lock:
-                if full_bits(effective.left) in TWO_HAND_SHAPES:
-                    self.pointer.pause()
-                    self.status = "GRID"
-                else:
-                    self.status = self.pointer.handle(frame, self.io)
 
     def _keyboard(self, frame, aspect):
         if self.live:
             target = _external_window()
             if target != self.target:
-                self.decoder.reset()
+                self.decoder.reset(keep_center=True)
                 self.decoder.ime_pending = self.decoder.romaji
                 self.display.letters = ""
                 self.target = target
             self.display.waiting_for_target = target is None
-        if self.display.waiting_for_target:
-            self.decoder.reset()
-            return
-        confirmed = self.decoder.process(frame, self.io, aspect=aspect)
+        output = None if self.display.waiting_for_target else self.io
+        confirmed = self.decoder.process(frame, output, aspect=aspect)
         if confirmed is not None:
             self.display.confirm(confirmed)
+            if self.display.sound and self.click:
+                self.click()
 
     def key(self, key):
         if self.pointer.editing:
@@ -166,7 +163,13 @@ class IntegratedInput:
             self.decoder.reset()
             self.pointer.open()
             return True
-        if ord("0") <= key <= ord("3"):
+        if key in (ord("v"), ord("V")):
+            self.display.sound = not self.display.sound
+            return True
+        if self.choice and key in (ord("+"), ord("="), ord("-")):
+            self.decoder.adjust_hold(20 if key == ord("-") else -20)
+            return True
+        if key - ord("0") in LABELS:
             self.select(key - ord("0"))
             return True
         if (self.choice in LAYOUTS and self.recorder is not None and self.ready
@@ -174,13 +177,11 @@ class IntegratedInput:
             if self.io.key_tap("a"):
                 self.display.confirm("a", probe=True)
             return True
-        if self.choice == 3:
+        if self.choice == 2:
             if key in (ord("f"), ord("F")):
                 self.decoder.set_dial_fingers(3 if self.decoder.dial_fingers == 5 else 5)
             elif key in (ord("r"), ord("R")):
                 self.decoder.reset()
-            elif key in (ord("+"), ord("="), ord("-")):
-                self.decoder.adjust_dial_hold(20 if key == ord("-") else -20)
         return False
 
     def mouse(self, event, x, y, flags, param):
@@ -188,19 +189,20 @@ class IntegratedInput:
             if (event == cv2.EVENT_LBUTTONDOWN and not self.keyboard.editing
                     and not self.pointer.editing):
                 width, top = self.bar_bounds
-                step = (width - 160) / 5
+                step = (width - 160) / len(BUTTONS)
                 index, offset = divmod(x - 150, step)
-                if 0 <= index < 5 and offset <= step - 6 and 6 <= y-top <= 40:
-                    if index == 4:
+                if 0 <= index < len(BUTTONS) and offset <= step - 6 and 6 <= y-top <= 40:
+                    action = BUTTONS[int(index)]
+                    if action == "mouse":
                         self.key(ord("m"))
                     else:
-                        self.select(int(index))
+                        self.select(action)
             return
         if self.pointer.editing:
             self.pointer.mouse(event, x, y, flags, param)
         elif self.keyboard.editing:
             self.keyboard.mouse(event, x, y, flags, param)
-        elif self.choice == 3 and event == cv2.EVENT_LBUTTONDOWN:
+        elif self.choice == 2 and event == cv2.EVENT_LBUTTONDOWN:
             self.dial.click(x, y, self.keyboard)
 
     def render(self, image, frame, footer):
@@ -210,10 +212,11 @@ class IntegratedInput:
             view = camera.render(image, frame)
             self.pointer.draw(view, camera.FONT, camera.SMALL, camera.JP)
         elif self.choice in LAYOUTS:
-            hand_frame = self.decoder.recognized_frame or frame
+            recognized = self.decoder.recognized_frame
+            hand_frame = replace(frame, left=recognized.left) if recognized else frame
             if self.keyboard.editing:
                 view = self.keyboard.render(width, height)
-            elif self.choice == 3:
+            elif self.choice == 2:
                 view = self.dial.render(image, hand_frame, self.decoder, self.display, width, height)
             else:
                 view = self.display.render(camera.render(image, hand_frame), hand_frame, self.decoder)
@@ -233,24 +236,35 @@ class IntegratedInput:
 
 
 def run_integrated(args, capture):
+    if args.tray:
+        try:
+            from .tray import run_tray
+        except ImportError as error:
+            raise RuntimeError("Install tray dependencies with python -m pip install -r requirements-tray.txt"
+                               f" ({error})") from error
     recorder = None
     if args.live:
         from core.windows import windows_input
 
         print("LIVE: sends keyboard and mouse input to Windows. F12 stops input.")
         if not capture["preview"]:
-            print("F6 standby / F7 left / F8 grid / F9 dial. Mouse active with all layouts.")
+            print("F6 standby / F7 left / F8 left dial. Mouse active with all layouts.")
         input("Press Enter to enable live input (Ctrl+C to cancel): ")
         session = windows_input()
     else:
         recorder = Recorder()
         session = InputController(recorder, clock_ms=lambda: monotonic_ns() // 1_000_000)
-    keys = _live_shortcuts() if args.live and not capture["preview"] else nullcontext()
-    with session as io, keys as poll:
-        app = IntegratedInput(io, live=args.live, romaji=args.romaji, recorder=recorder, poll=poll)
+    keys = _live_shortcuts() if args.live and not capture["preview"] and not args.tray else nullcontext()
+    with session as io, keys as poll, ThreadPoolExecutor(max_workers=1) as audio:
+        app = IntegratedInput(io, live=args.live, romaji=args.romaji, recorder=recorder, poll=poll,
+                              click=lambda: audio.submit(play_click), mute=args.mute,
+                              dial_fingers=args.dial_fingers, dial_hold_ms=args.dial_hold_ms)
         with app.pointer.session(io):
             app.select(args.start)
-            camera.run(args.camera, args.frames, app=app, **capture)
+            if args.tray:
+                run_tray(app, args, capture)
+            else:
+                camera.run(args.camera, args.frames, app=app, **capture)
 
 
 if __name__ == "__main__":

@@ -9,6 +9,7 @@ from .camera_preview import JP, PANEL_WIDTH, SMALL, _font
 
 
 LIVE_WIDTH = 180
+LEFT_WIDTH = 120
 INK = "#17191e"
 RED = "#ed1729"
 GREY = "#68717f"
@@ -71,22 +72,20 @@ def reference(hands, assignments, selected, height):
 
 
 @lru_cache(maxsize=64)
-def live_hands(left_state, right_state, height):
-    """Cache only per-finger states so landmark motion does not invalidate the panel."""
-    panel = Image.new("RGB", (LIVE_WIDTH, height), "#f0f3f6")
+def live_left_hand(state, height):
+    """Show only the typing hand, independently of the mouse hand."""
+    panel = Image.new("RGB", (LEFT_WIDTH, height), "#f0f3f6")
     draw = ImageDraw.Draw(panel)
-    draw.text((90, 14), "現在の手形" if JP else "Live hands", font=SMALL, fill=INK, anchor="mm")
-    for right, state in enumerate((left_state, right_state)):
-        x = 45 + right * 90
-        fingers = tuple(getattr(state, name) for name in FINGERS) if state else None
-        icon = hand_icon(fingers, right=bool(right))
-        panel.paste(icon, (x-32, 29), icon)
-        label = ("左手", "右手")[right] if JP else ("Left", "Right")[right]
-        if state is None:
-            label += " 未検出" if JP else " absent"
-        draw.text((x, 119), label, font=TINY, fill=INK if state else GREY, anchor="mm")
-    draw.ellipse((16, 138, 24, 146), fill=RED)
-    draw.text((30, 142), "曲げた指" if JP else "Bent", font=TINY, fill=INK, anchor="lm")
-    draw.ellipse((105, 138, 113, 146), fill="white", outline=GREY, width=2)
-    draw.text((119, 142), "不明" if JP else "Unknown", font=TINY, fill=INK, anchor="lm")
+    x = LEFT_WIDTH // 2
+    title = "現在の左手" if JP else "Left hand"
+    if state is None:
+        title = "左手 未検出" if JP else "No left hand"
+    draw.text((x, 15), title, font=SMALL, fill=INK if state else GREY, anchor="mm")
+    fingers = tuple(getattr(state, name) for name in FINGERS) if state else None
+    icon = hand_icon(fingers)
+    panel.paste(icon, (x-32, 30), icon)
+    draw.ellipse((14, 119, 22, 127), fill=RED)
+    draw.text((30, 123), "曲げた指" if JP else "Bent", font=TINY, fill=INK, anchor="lm")
+    draw.ellipse((14, 137, 22, 145), fill="white", outline=GREY, width=2)
+    draw.text((30, 141), "不明" if JP else "Unknown", font=TINY, fill=INK, anchor="lm")
     return panel
