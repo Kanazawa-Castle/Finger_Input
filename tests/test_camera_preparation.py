@@ -5,9 +5,79 @@ import cv2
 import numpy as np
 
 from examples import camera_preview
+from core.hand_state import HandFrame, HandState
 
 
 class CameraPreparationTests(unittest.TestCase):
+    def test_mixed_lighting_keeps_midtone_hand_and_background(self):
+        hands = [HandState(side, palm_position=(x, .5), landmarks=((x, .5, 0),)*21)
+                 for side, x in (("left", .25), ("right", .75))]
+        frame = HandFrame(1, 33, *hands)
+        for left, right, expected in [(30, 125, [90, 125]), (30, 240, [90, 200]),
+                                      (240, 30, [200, 90]), (125, 240, [125, 200])]:
+            image = np.full((100, 200, 3), 140, np.uint8)
+            image[:, :80] = left
+            image[:, 120:] = right
+            camera_preview._adjust_exposure(image, frame, None, 66)
+            self.assertEqual(image[50, [50, 150], 0].tolist(), expected)
+            self.assertEqual(image[50, 100, 0], 140)
+
+    def test_rotated_palm_ignores_small_specular_reflection(self):
+        points = [(.5, .5, 0)] * 21
+        points[5], points[17] = (.5, .3, 0), (.5, .7, 0)
+        hand = HandState("left", palm_position=(.5, .5), landmarks=tuple(points))
+        image = np.full((200, 200, 3), 45, np.uint8)
+        image[95:105, 95:105] = 255
+        self.assertEqual(camera_preview._palm_level(image, hand, None), 45)
+
+    def test_meter_smooths_small_changes_and_reacts_immediately_to_large_ones(self):
+        history = {}
+        image = np.zeros((100, 100, 3), np.uint8)
+        def sample(level, reset=False, age=33):
+            image.fill(level)
+            hand = HandState("right", palm_position=(.5, .5), landmarks=((.5, .5, 0),)*21,
+                             tracking_reset=reset)
+            camera_preview._adjust_exposure(image, HandFrame(1, 33, right=hand),
+                                            None, 33+age, history)
+            return image[50, 50, 0]
+
+        self.assertEqual(sample(40), 90)
+        sample(50)
+        self.assertTrue(40 < history["right"] < 50)
+        self.assertEqual(sample(240), 200)
+        self.assertEqual(sample(30), 90)
+        self.assertEqual(sample(40, reset=True), 90)
+        self.assertEqual(history["right"], 40)
+        sample(42, age=101)
+        self.assertEqual(history, {})
+
+    def test_tone_curves_preserve_order_and_do_not_introduce_clipping(self):
+        for shadow in (22.5, 45, 90):
+            for highlight in (200, 220, 245):
+                table = camera_preview._tone_curve(shadow, highlight)
+                self.assertTrue(np.all(table[1:] >= table[:-1]))
+                self.assertLess(table[254], 255)
+                self.assertEqual(table[255], 255)
+                self.assertTrue(np.array_equal(table[120:161], np.arange(120, 161)))
+
+    def test_palm_metering_in_moving_crop_and_stale_fallback(self):
+        hand = HandState("right", palm_position=(.75, .5), landmarks=((.75, .5, 0),)*21)
+        frame = HandFrame(0, 0, right=hand)
+        region = (200, 0, 200, 400, 200)
+        image = np.full((200, 200, 3), 220, np.uint8)
+        image[80:120, 80:120] = 30
+        stale = image.copy()
+        camera_preview._adjust_exposure(image, frame, region, 33)
+        self.assertEqual(image[100, 100, 0], 90)
+        self.assertLess(image[0, 0, 0], 255)
+        camera_preview._adjust_exposure(stale, frame, region, 150)
+        self.assertEqual(stale[100, 100, 0], 30)
+        image.fill(15)
+        image[80:120, 80:120] = 240
+        camera_preview._adjust_exposure(image, frame, region, 33)
+        self.assertLess(image[100, 100, 0], 240)
+        self.assertEqual(image[0, 0, 0], 15)
+
     def test_far_uses_full_resolution_before_mirroring(self):
         source = np.zeros((1080, 1920, 3), dtype=np.uint8)
         source[270, 1229] = (7, 8, 9)
@@ -29,14 +99,14 @@ class CameraPreparationTests(unittest.TestCase):
                 camera_preview.main()
                 self.assertEqual(run.call_args.kwargs["far"], expected)
 
-    def test_dark_frame_gain_is_capped_and_saturates_without_wrapping(self):
+    def test_dark_frame_gain_is_capped_and_preserves_bright_objects(self):
         for value, expected in [(0, 0), (10, 40), (35, 90), (89, 90), (90, 90), (151, 151)]:
             with self.subTest(value=value):
                 image = np.full((64, 64, 3), value, np.uint8)
                 image[1, 1] = 200
                 camera_preview._brighten_if_dark(image)
                 self.assertEqual(image[0, 0, 0], expected)
-                self.assertEqual(image[1, 1, 0], min(255, round(200 * expected / value)) if value else 200)
+                self.assertEqual(image[1, 1, 0], 200)
 
     def test_normal_light_keeps_pixels_unchanged(self):
         source = np.random.default_rng(8).integers(256, size=(540, 960, 3), dtype=np.uint8)
