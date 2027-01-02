@@ -1,9 +1,12 @@
 import unittest
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from core.hand_state import FingerContacts, FingerState, HandState
 from core.mock_data import MockFrames
+from core.input_controller import InputController, Recorder
+from mouse.handler import handle_mouse
 from core.recognition import CONTACT_TIPS, HandTracker, finger_contacts
 
 
@@ -22,6 +25,29 @@ def detection(*hands):
 
 
 class Contacts(unittest.TestCase):
+    def test_duplicate_reset_does_not_inherit_sustained_pinch(self):
+        tracker = HandTracker()
+        for i in range(5):
+            tracker.convert(detection(("Right", .2)), i * 33, image_size=(800, 400))
+        frame = tracker.convert(detection(("Right", .5), ("Right", .2)), 165,
+                                image_size=(800, 400))
+        self.assertTrue(frame.right.tracking_reset)
+        self.assertFalse(frame.right.finger_contacts.thumb_index)
+
+    def test_depth_blends_at_old_pinch_boundary(self):
+        from core.recognition import contact_distances
+        coords = points(1)
+        coords[0], coords[12] = (0, -1, 0), (1, 1, 0)
+        coords[3], coords[7] = (-.2, 0, 0), (.5, 0, .8)
+        samples = []
+        for gap in (.18, .2199, .2201, .26):
+            coords[8] = (gap, 0, .8)
+            samples.append(contact_distances(coords)["thumb_index"])
+        self.assertEqual(samples, sorted(samples))
+        self.assertLess(samples[2] - samples[1], .002)
+        self.assertLess(samples[0], .35)
+        self.assertGreater(samples[-1], .44)
+
     def test_each_pair_and_scale(self):
         for pair, tip in CONTACT_TIPS.items():
             for scale in (.05, .1):
@@ -263,14 +289,70 @@ class Contacts(unittest.TestCase):
     def test_depth_guard_does_not_delay_clear_or_unconfirmed_releases(self):
         for count, elapsed, distance, gap, middle in (
                 (2, 33, .5, .16, 1), (5, 80, .5, .16, 1),
-                (5, 33, .5, .30, 1), (5, 33, .7, .16, 1), (5, 33, .5, .16, .2)):
+                (5, 33, .5, .30, 1), (5, 33, .7, .16, 1), (5, 33, .5, .8, .2)):
             tracker = HandTracker()
             for i in range(count):
                 tracker.convert(self.pinch_frame(8, .2, .16), i * 33, image_size=(800, 400))
-            result = self.pinch_frame(8, distance, gap, middle)
+            result = self.pinch_frame(8, distance, gap, middle, .1 if middle == .2 else .8)
             hand = tracker.convert(result, i * 33 + elapsed, image_size=(800, 400)).right
             self.assertFalse(hand.finger_contacts.thumb_index)
             self.assertIs(hand.finger_contacts.thumb_middle, middle == .2)
+
+    def test_switch_checks_new_finger_without_reassigning_contact(self):
+        for tip, pair, other in ((8, "thumb_index", "thumb_middle"),
+                                 (12, "thumb_middle", "thumb_index")):
+            for gap, expected in ((.8, None), (.1, True)):
+                tracker = HandTracker()
+                tracker.convert(self.pinch_frame(tip, .2, .12), 0, image_size=(800, 400))
+                result = self.pinch_frame(tip, .5, .8, .2, gap)
+                state = tracker.convert(result, 33, image_size=(800, 400)).right.finger_contacts
+                self.assertFalse(getattr(state, pair))
+                self.assertIs(getattr(state, other), expected)
+
+    def test_clear_projected_opening_releases_in_band_on_same_frame(self):
+        for tip, pair in ((8, "thumb_index"), (12, "thumb_middle")):
+            for distance, gap, expected in ((.4, .55, False), (.4, .26, True), (.2, .55, True)):
+                tracker = HandTracker()
+                tracker.convert(self.pinch_frame(tip, .2, .12), 0, image_size=(800, 400))
+                result = self.pinch_frame(tip, distance, gap)
+                state = tracker.convert(result, 33, image_size=(800, 400)).right.finger_contacts
+                self.assertIs(getattr(state, pair), expected)
+
+    def test_spike_after_borderline_pinch_requires_two_close_samples(self):
+        for last, before, now, expected in ((.38, .15, .16, True), (.41, .15, .16, False),
+                                            (.38, .21, .16, False), (.2, .12, .21, False)):
+            tracker = HandTracker()
+            for i in range(5):
+                tracker.convert(self.pinch_frame(8, .2, .12), i*33, image_size=(800, 400))
+            tracker.convert(self.pinch_frame(8, last, before), 165, image_size=(800, 400))
+            spike = self.pinch_frame(8, .5, now)
+            state = tracker.convert(spike, 198, image_size=(800, 400)).right
+            self.assertIs(state.finger_contacts.thumb_index, expected)
+            self.assertAlmostEqual(state.contact_distances["thumb_index"], .5)
+            again = tracker.convert(spike, 231, image_size=(800, 400)).right
+            self.assertFalse(again.finger_contacts.thumb_index)
+
+    def test_recorder_drag_survives_depth_spike_and_drops_once(self):
+        tracker = HandTracker()
+        log = Recorder()
+        io = self.enterContext(InputController(log))
+        io.set_mode("mouse")
+        peace = FingerState(False, True, True, False, False)
+        sequence = ([(1, .8)]*3 + [(.2, .12)]*7
+                    + [(.38, .15), (.5, .16), (.2, .13), (.4, .55)])
+        actions = []
+        for i, (distance, gap) in enumerate(sequence):
+            result = self.pinch_frame(8, distance, gap)
+            for point in result.hand_landmarks[0]:
+                point.x += max(0, i-7)*.025
+            frame = tracker.convert(result, i*33, image_size=(800, 400))
+            if i < 3:
+                frame = replace(frame, right=replace(frame.right, fingers=peace))
+            if io.update(frame, camera_connected=True):
+                actions.append(handle_mouse(frame, io))
+        self.assertEqual(actions[-5:], ["DRAG"]*4 + ["DROP"])
+        self.assertEqual([e for e in log.events if e[0] != "mouse_move"],
+                         [("mouse_press", "left"), ("mouse_release", "left")])
 
     def test_pad_contact_and_distance_output(self):
         coords = points(.40)

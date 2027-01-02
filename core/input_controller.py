@@ -45,6 +45,7 @@ class InputController:
         self._lock = RLock()
         self._held = {}
         self._hands = set()
+        self._mouse_only_frame = False
         self._last_frame_id = -1
         self._last_timestamp_ms = -1
         self._clock_ms = clock_ms
@@ -54,6 +55,10 @@ class InputController:
     @property
     def state(self) -> SystemState:
         return self._state
+
+    @property
+    def mouse_only_frame(self) -> bool:
+        return self._mouse_only_frame
 
     def __enter__(self):
         return self
@@ -107,10 +112,17 @@ class InputController:
                 if camera_connected is True and self.state.camera_connected is not True:
                     self._state = replace(self.state, camera_connected=True)
 
+            self._mouse_only_frame = False
             hands = {side for side in ("left", "right") if getattr(frame, side)}
             if self.state.mode == "combined" and fresh and self.state.camera_connected is not False:
                 # A reset on one side must not cancel the other hand's gesture.
+                previous = self._hands
                 self._hands = {side for side in hands if not getattr(frame, side).tracking_reset}
+                self._mouse_only_frame = (
+                    "right" in previous and self._hands == {"right"}
+                    and ("left" in previous or frame.left is not None)
+                    and ("mouse", "left") in self._held
+                )
                 if "left" not in self._hands:
                     self._release_held("key")
                 if "right" not in self._hands:
