@@ -59,7 +59,7 @@ class TestLeftDial(unittest.TestCase):
         frame = self.frames.next(left=hand, step_ms=ms)
         if self.io.update(frame):
             return self.decoder.process(frame, self.io, aspect=aspect)
-        self.decoder.reset()
+        self.decoder.tracking_lost(frame.timestamp_ms)
         return None
 
     def arm(self, center=0, bits=OPEN):
@@ -188,6 +188,40 @@ class TestLeftDial(unittest.TestCase):
         for bits in ("1?111", "1?111", SINGLE[1], SINGLE[1]):
             self.assertIsNone(self.feed(0, bits, 100))
         self.assertEqual(self.log.events, [("key_press", "i"), ("key_release", "i")])
+
+    def test_repeated_turns_follow_palm_while_input_is_blocked(self):
+        self.arm()
+        self.tap(0, SINGLE[0], "a")
+        # A held key, missing fingers, an invalid chord, and a fist must
+        # never freeze the displayed row or turn rotation into repeated keys.
+        for pose in (SINGLE[0], "0?111", "??111", "00111", "10000"):
+            for angle, group in [(40, 0), (0, 2), (-40, 4), (0, 2)] * 5:
+                self.assertIsNone(self.feed(angle, pose))
+                self.assertEqual(self.decoder.dial.group, group)
+                self.assertIsNone(self.decoder.candidate_key)
+        self.assertEqual(self.log.events, [("key_press", "a"), ("key_release", "a")])
+        self.tap(40, SINGLE[1], "z")
+
+    def test_unrecognized_pose_does_not_create_a_drift_lock(self):
+        self.arm()
+        for pose in ("??111", "0?111", "00111"):
+            for angle, group in ((0, 2), (20, 1), (-20, 3), (40, 0)):
+                self.assertIsNone(self.feed(angle, pose, 200))
+                self.assertEqual(self.decoder.dial.group, group)
+            self.assertFalse(self.decoder.dial.locked)
+        self.assertFalse(self.log.events)
+
+    def test_unusable_palm_angle_reopens_without_losing_zero(self):
+        self.arm(center=11)
+        self.feed(11, SINGLE[1])
+        self.feed(11, size=0)
+        self.assertFalse(self.decoder.armed)
+        for angle in (31, 51, 31, 11, -9, -29):
+            self.feed(angle)
+        self.assertTrue(self.decoder.armed)
+        self.assertAlmostEqual(self.decoder.dial.zero, 11)
+        self.assertEqual(self.decoder.dial.group, 4)
+        self.assertFalse(self.log.events)
 
     def test_speed_limits_and_switching_layouts(self):
         self.assertEqual(self.decoder.arm_ms, 90)

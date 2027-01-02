@@ -30,6 +30,7 @@ KEY_FONT = _font(28) or ImageFont.load_default(28)
 TINY = _font(12) or ImageFont.load_default(12)
 STATUS = {
     "open": ("左手を開いて正面を設定", "Open left hand to center"),
+    "reopen": ("左手を開いて入力を再開", "Open left hand to resume"),
     "calibrating": ("そのまま保持して正面を設定", "Hold still to center"),
     "ready": ("傾けて選び、指を曲げる", "Tilt, then bend a finger"),
     "release": ("指を伸ばして次の入力へ", "Open hand for next key"),
@@ -141,8 +142,9 @@ class DialDisplay:
     def guide(self, frame, decoder, *, side=None):
         """Draw the selector alone. Never resize, convert or display the camera frame."""
         dial = decoder.dial
+        needs_release = dial.status == "release" and decoder.confirmed_code is None
         hint = STATUS[dial.status][0 if JP else 1] if (
-            not decoder.armed or dial.status in ("drift", "unknown", "invalid")) else None
+            not decoder.armed or needs_release or dial.status in ("drift", "unknown", "invalid")) else None
         # After the lift animation, wrist jitter alone does not change the
         # needle-free guide. Reuse its pixels until a visible property changes.
         moving = dial.group_since_ms is not None and frame.timestamp_ms - dial.group_since_ms < LIFT_MS

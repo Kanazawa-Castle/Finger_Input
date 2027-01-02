@@ -246,6 +246,43 @@ class IntegratedTests(unittest.TestCase):
         self.feed(count=9)
         self.assertFalse(self.app.decoder.armed)
 
+    def test_continuous_turns_resume_after_long_tracking_gaps(self):
+        from dataclasses import replace
+        from math import cos, radians, sin
+
+        def turn(degrees, bits="11111", count=1):
+            self.dial_hand(bits)
+            points = list(self.left.landmarks)
+            theta = radians(degrees + 12)
+            points[9] = (.5 + .12*sin(theta)*9/16, .4 - .12*cos(theta), 0)
+            self.left = replace(self.left, landmarks=tuple(points))
+            self.feed(count=count)
+
+        self.app.select(2)
+        turn(0, count=6)
+        decoder = self.app.decoder
+        sweep = [*range(0, 60, 10), *range(60, -60, -10), *range(-60, 0, 10)]
+        for _ in range(3):
+            for angle in sweep:
+                turn(angle)
+            self.left = None
+            self.feed(count=10)
+            self.assertFalse(decoder.armed)
+            turn(40, "10111", 6)
+            self.assertFalse(decoder.armed)
+            self.assertEqual(decoder.dial.group, 0)
+            for angle in sweep:
+                turn(angle)
+                if angle in (-40, -20, 0, 20, 40):
+                    self.assertEqual(decoder.dial.group, 2 - angle//20)
+            self.assertTrue(decoder.armed)
+            self.assertAlmostEqual(decoder.dial.zero, 12)
+        self.assertFalse(self.log.events)
+        turn(-20, "10111", 6)
+        self.assertEqual(self.log.events, [("key_press", "y"), ("key_release", "y")])
+        self.app.select(2)
+        self.assertIsNone(decoder.dial.zero)
+
     def test_dial_centers_before_focus_and_confirms_only_after_focus(self):
         self.app.live = True
         self.app.select(2)

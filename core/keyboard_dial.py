@@ -48,6 +48,7 @@ def relative(angle, zero):
 class LeftDial:
     def __init__(self):
         self.zero = None
+        self.reopening = False
         self.start_angle = None
         self.start_ms = None
         self.angle = 0.0
@@ -64,15 +65,27 @@ class LeftDial:
         self.pressed = ()
         self.status = "open"
 
+    @property
+    def armed(self):
+        return self.zero is not None and not self.reopening
+
     def resume_from(self, previous):
         """Keep orientation and repeat protection, never a pending hold."""
         self.zero = previous.zero
         self.group = previous.group
         self.angle = previous.angle
-        if previous.locked:
+        if previous.reopening:
+            self.wait_for_open()
+        elif previous.locked:
             self._lock("release", previous.pressed)
         else:
             self.status = "ready"
+
+    def wait_for_open(self):
+        """After a tracking gap, re-arm without treating a tilted hand as zero."""
+        self.reopening = True
+        self.start_ms = None
+        self.status = "reopen"
 
     def _lock(self, status, pressed=()):
         self.locked = True
@@ -102,6 +115,18 @@ class LeftDial:
             self.start_ms = None
             self.status = "ready"
 
+    def _measure(self, angle):
+        raw = relative(angle, self.zero)
+        # Near the atan2 seam stay on the side we approached.
+        if abs(raw) >= 160 and self.group in (0, 4):
+            raw = 180 if self.group == 0 else -180
+        self.angle = max(-50, min(50, raw))
+
+    def follow(self, angle, now):
+        """Track the palm even while a fist stroke suppresses key selection."""
+        self._measure(angle)
+        self._rotate(now)
+
     def _rotate(self, now):
         if abs(self.angle - CENTERS[self.group]) > 10 + HYSTERESIS:
             self.group = min(range(5), key=lambda i: abs(CENTERS[i] - self.angle))
@@ -128,7 +153,7 @@ class LeftDial:
         return bent
 
     def update(self, angle, fingers, count, now, arm_ms):
-        """Follow quick turns at bend onset, then lock the group until release."""
+        """Only freeze the group during a pending, stable key selection."""
         if self.zero is None:
             # One hidden joint need not block centering. Never calibrate on a
             # known bend or turn an incomplete reading into a key selection.
@@ -138,15 +163,24 @@ class LeftDial:
             return None
 
         bent = self._read_fingers(fingers, count, now)
-        raw = relative(angle, self.zero)
-        # The dial has physical stops, not a wraparound. Near the atan2 seam
-        # stay on the side we approached even if the measured sign flickers.
-        if abs(raw) >= 160 and self.group in (0, 4):
-            raw = 180 if self.group == 0 else -180
-        self.angle = max(-50, min(50, raw))
+        self._measure(angle)
+        if self.reopening:
+            self._rotate(now)
+            if bent != ():
+                self.start_ms = None
+                return None
+            if self.start_ms is None:
+                self.start_ms = now
+            if now - self.start_ms < arm_ms:
+                return None
+            self.reopening = False
+            self.start_ms = None
+            self.locked = False
+            self.pressed = ()
+
         # Once an end is selected, tolerate a slight inward turn during a bend.
-        on_edge = ((self.group == 0 and raw >= EDGE_HOLD_MIN)
-                   or (self.group == len(CENTERS) - 1 and raw <= -EDGE_HOLD_MIN))
+        on_edge = ((self.group == 0 and self.angle >= EDGE_HOLD_MIN)
+                   or (self.group == len(CENTERS) - 1 and self.angle <= -EDGE_HOLD_MIN))
         opened = bent == ()
         if bent is None:
             visible = [getattr(fingers, name) for name in TRACKED[count]]
@@ -154,8 +188,6 @@ class LeftDial:
                 # Release only if every finger used for the last key is visibly open.
                 opened = bool(self.pressed) and all(getattr(fingers, name) is True
                                                     for name in self.pressed)
-                if not opened and not (on_edge and self.bridging and self.last_bent):
-                    self._rotate(now)
         if opened:
             self.bend_angle = None
             self._rotate(now)
@@ -175,12 +207,20 @@ class LeftDial:
                 self.pressed = ()
         self.release_ms = None
         if self.locked:
+            self._rotate(now)
             self.status = "release"
             return None
         if bent is None:
+            if not (on_edge and self.bridging and self.last_bent):
+                self._rotate(now)
             self.status = "unknown"
             return None
-        if self.bend_angle is None or now - self.bend_ms <= SETTLE_MS or abs(raw) >= CENTERS[0]:
+        if bent not in BENDS[count]:
+            self.bend_angle = None
+            self._rotate(now)
+            self.status = "invalid"
+            return None
+        if self.bend_angle is None or now - self.bend_ms <= SETTLE_MS or abs(self.angle) >= CENTERS[0]:
             if self.bend_angle is None:
                 self.bend_ms = now
             if not on_edge:
@@ -189,9 +229,7 @@ class LeftDial:
         if not on_edge and (abs(self.angle - self.bend_angle) > DRIFT_LIMIT
                             or abs(self.angle - CENTERS[self.group]) > 10 + DRIFT_LIMIT):
             self._lock("drift")
-            return None
-        if bent not in BENDS[count]:
-            self.status = "invalid"
+            self._rotate(now)
             return None
         self.status = "holding"
         column = BENDS[count].index(bent) + 1

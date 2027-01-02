@@ -193,29 +193,35 @@ class KeyboardDecoder:
     def candidate_key(self) -> str | None:
         return self.key_for(self.candidate_code) if self.candidate_code else None
 
+    @property
+    def armed(self) -> bool:
+        return self.hands != DIAL or self.dial.armed
+
     def reset(self, *, keep_center: bool = False) -> None:
         """On focus changes keep dial orientation, never an unconfirmed input."""
         previous = self.dial if keep_center and self.hands == DIAL else None
-        self._resume_until_ms = None
+        if previous is None:
+            self._resume_until_ms = None
         self.start_since_ms: int | None = None
         self.enter = FistEnter()
         self.dial = LeftDial()
         if previous is not None and previous.zero is not None:
             self.dial.resume_from(previous)
-        self.armed = self.hands != DIAL or self.dial.zero is not None
         self.recognized_frame: HandFrame | None = None
         self.confirmed_code: PoseCode | None = None
         self.last_frame_id: int | None = None
         self._clear_candidate()
 
     def tracking_lost(self, now: int) -> None:
-        """Cancel a pending key immediately, but bridge a brief loss of the palm."""
-        if self.dial.zero is not None and self.recognized_frame is not None:
-            until = self.recognized_frame.timestamp_ms + TRACKING_GRACE_MS
-            self.reset(keep_center=True)
-            self._resume_until_ms = until
-        if self._resume_until_ms is None or now > self._resume_until_ms:
+        """Cancel candidates immediately. A longer gap requires reopening, not re-centering."""
+        if self.dial.zero is None:
             self.reset()
+            return
+        if self.recognized_frame is not None:
+            self._resume_until_ms = self.recognized_frame.timestamp_ms + TRACKING_GRACE_MS
+            self.reset(keep_center=True)
+        if self._resume_until_ms is None or now > self._resume_until_ms:
+            self.dial.wait_for_open()
 
     def _clear_candidate(self) -> None:
         self.candidate_code: PoseCode | None = None
@@ -263,14 +269,15 @@ class KeyboardDecoder:
     def _left_dial(self, frame: HandFrame, io: InputController | None, aspect: float) -> str | None:
         angle = palm_angle(frame.left, aspect)
         if angle is None:
-            self.reset()
+            self.reset(keep_center=True)
+            if self.dial.zero is not None:
+                self.dial.wait_for_open()
             return None
         dial = self.dial
         group = dial.group
         code = dial.update(angle, frame.left.fingers, self.dial_fingers, frame.timestamp_ms, self.arm_ms)
         if dial.gap_expired:
             self._clear_candidate()
-        self.armed = dial.zero is not None
         self.start_since_ms = dial.start_ms
         if group != dial.group:
             self.confirmed_code = None
@@ -303,7 +310,7 @@ class KeyboardDecoder:
         if self.last_frame_id is not None and frame.frame_id != self.last_frame_id + 1:
             self.tracking_lost(frame.timestamp_ms)
         if self._resume_until_ms is not None and frame.timestamp_ms > self._resume_until_ms:
-            self.reset()
+            self.dial.wait_for_open()
         self._resume_until_ms = None
         self.last_frame_id = frame.frame_id
         frame = replace(frame, left=refine_fingers(frame.left, aspect),
@@ -316,7 +323,12 @@ class KeyboardDecoder:
                 self._clear_candidate()
             return None
         stroke_hand = frame.left if left_only else frame.right
-        if self.armed and is_fist(stroke_hand):
+        fist = self.armed and is_fist(stroke_hand)
+        if self.hands == DIAL and (fist or self.enter.locked):
+            angle = palm_angle(frame.left, aspect)
+            if angle is not None:
+                self.dial.follow(angle, frame.timestamp_ms)
+        if fist:
             return self._drop(stroke_hand, frame.timestamp_ms, io, aspect)
         # Keep partial releases out of the key decoder until the fingers reopen.
         self.enter.update(stroke_hand, frame.timestamp_ms, False, aspect)
