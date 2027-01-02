@@ -129,7 +129,7 @@ class IntegratedInput:
                 self.pointer.pause()
                 self.status = "WAIT"
                 if not self.ready and self.choice and not self.keyboard.editing and not self.pointer.editing:
-                    self.decoder.tracking_lost(frame.timestamp_ms)
+                    self.decoder.tracking_lost(frame.timestamp_ms, left=frame.left, aspect=aspect)
                 elif self.decoder.last_frame_id is not None:
                     self.decoder.reset()
                 return

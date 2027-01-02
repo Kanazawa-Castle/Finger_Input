@@ -91,6 +91,28 @@ class TrayTests(unittest.TestCase):
         self.assertLess(guide.width(), width)
         self.assertAlmostEqual(guide.windowOpacity(), .70, delta=.01)
 
+    def test_dial_moves_from_first_detection_before_focus_or_calibration(self):
+        self.app.live = True
+        self.tray.choose(2)
+        self.hand = None
+        self.feed()
+        waiting = self.session.image
+        with patch("examples.integrated._external_window", return_value=None) as target:
+            for x, group in ((.7, 0), (.3, 4), (.5, 2)):
+                points = [(.5, .6, 0)] * 21
+                points[9] = (x, .4, 0)
+                self.hand = HandState("left", landmarks=tuple(points))
+                self.feed()
+                self.assertFalse(self.app.decoder.armed)
+                self.assertEqual(self.app.decoder.dial.group, group)
+                self.assertNotEqual(self.session.image.tobytes(), waiting.tobytes())
+            target.return_value = 123
+            self.hand = HandState("left", FingerState(True, True, True, True, True),
+                                  landmarks=tuple(points))
+            self.feed(5)
+            self.assertTrue(self.app.decoder.armed)
+        self.assertFalse(self.log.events)
+
     def test_menu_shortcuts_dial_and_standby(self):
         self.tray.modes[2].trigger()
         points = [(0.5, 0.6, 0)] * 21

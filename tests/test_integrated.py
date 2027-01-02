@@ -246,6 +246,34 @@ class IntegratedTests(unittest.TestCase):
         self.feed(count=9)
         self.assertFalse(self.app.decoder.armed)
 
+    def test_repeated_reacquisition_tracks_angle_without_typing(self):
+        from dataclasses import replace
+
+        self.app.select(2)
+        self.dial_hand()
+        self.feed(count=6)
+        decoder = self.app.decoder
+        for right in (None, self.peace):
+            for direction in (1, -1) * 10:
+                self.left = None
+                self.feed(right)
+                self.dial_hand("10111")
+                points = list(self.left.landmarks)
+                points[9] = (.5 + direction * .1, .28, 0)
+                self.left = replace(self.left, landmarks=tuple(points))
+                self.feed(right)
+                self.assertEqual(decoder.dial.group, 0 if direction == 1 else 4)
+                self.assertIsNone(decoder.candidate_key)
+                self.assertIsNone(decoder.recognized_frame)
+        self.feed(count=6)
+        self.assertFalse(decoder.armed)
+        self.assertFalse(self.log.events)
+        self.dial_hand()
+        self.feed(count=5)
+        self.dial_hand("10111")
+        self.feed(count=5)
+        self.assertEqual(self.log.events, [("key_press", "i"), ("key_release", "i")])
+
     def test_continuous_turns_resume_after_long_tracking_gaps(self):
         from dataclasses import replace
         from math import cos, radians, sin

@@ -57,11 +57,12 @@ def preview(args, io, *, trial=None, settings_path=PREFERENCE):
             if not camera.isOpened():
                 raise RuntimeError("Cannot open camera. Check permissions or use --camera 1.")
             camera_preview._configure_capture(camera)
+            exposure = camera_preview._exposure_guard(camera, args.camera)
         except BaseException:
             camera.release()
             raise
 
-        with LatestFrame(camera) as stream, ThreadPoolExecutor(max_workers=1) as audio:
+        with LatestFrame(camera, exposure) as stream, ThreadPoolExecutor(max_workers=1) as audio:
             while io.state.running:
                 timestamp, image = stream.take()
                 if timestamp <= tracker.previous.timestamp_ms:
@@ -88,9 +89,10 @@ def preview(args, io, *, trial=None, settings_path=PREFERENCE):
                         decoder.ime_pending = decoder.romaji
                         display.letters = ""
                     display.waiting_for_target = window is None
+                aspect = image.shape[1] / image.shape[0]
                 if ready and not settings.editing:
                     output = None if display.waiting_for_target else io
-                    confirmed = decoder.process(frame, output, aspect=image.shape[1]/image.shape[0])
+                    confirmed = decoder.process(frame, output, aspect=aspect)
                     frame = decoder.recognized_frame or frame
                     if confirmed is not None:
                         display.confirm(confirmed)
@@ -98,7 +100,7 @@ def preview(args, io, *, trial=None, settings_path=PREFERENCE):
                             audio.submit(play_click)
                         print(f"[KEY CONFIRMED] {confirmed}", flush=True)
                 elif not ready:
-                    decoder.tracking_lost(frame.timestamp_ms)
+                    decoder.tracking_lost(frame.timestamp_ms, left=frame.left, aspect=aspect)
                 else:
                     decoder.reset()
 

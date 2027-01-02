@@ -74,12 +74,14 @@ class LeftDial:
         self.zero = previous.zero
         self.group = previous.group
         self.angle = previous.angle
-        if previous.reopening:
-            self.wait_for_open()
-        elif previous.locked:
+        if self.zero is None:
+            return
+        if previous.locked:
             self._lock("release", previous.pressed)
         else:
             self.status = "ready"
+        if previous.reopening:
+            self.wait_for_open()
 
     def wait_for_open(self):
         """After a tracking gap, re-arm without treating a tilted hand as zero."""
@@ -98,32 +100,43 @@ class LeftDial:
 
     def begin_drop(self):
         """Suspend selection during a left-fist stroke, retaining the dial center."""
-        self._lock("drop")
+        self._lock("drop", self.pressed)
         self.bend_angle = self.last_known_ms = None
         self.bridging = False
+
+    def _open_hand(self, fingers, count):
+        """One hidden finger is OK unless it must visibly release the last key."""
+        values = [getattr(fingers, name) for name in TRACKED[count]]
+        return (False not in values and values.count(None) <= 1
+                and all(getattr(fingers, name) is True for name in self.pressed))
 
     def _calibrate(self, angle, opened, now, arm_ms):
         if not opened:
             self.start_ms = None
             self.status = "open"
             return
-        if self.start_ms is None or abs(relative(angle, self.start_angle)) > CENTER_TOLERANCE:
+        if self.start_ms is None:
             self.start_ms, self.start_angle = now, angle
+        elif self.start_angle is not None and abs(relative(angle, self.start_angle)) > CENTER_TOLERANCE:
+            # A user already turning the dial has no stationary reference.
+            # Keep the open-hand timer and use the same vertical as the preview.
+            self.start_angle = None
         self.status = "calibrating"
         if now - self.start_ms >= arm_ms:
-            self.zero = self.start_angle + relative(angle, self.start_angle) / 2
+            self.zero = (0.0 if self.start_angle is None else
+                         self.start_angle + relative(angle, self.start_angle) / 2)
             self.start_ms = None
             self.status = "ready"
 
     def _measure(self, angle):
-        raw = relative(angle, self.zero)
+        raw = relative(angle, self.zero if self.zero is not None else 0.0)
         # Near the atan2 seam stay on the side we approached.
         if abs(raw) >= 160 and self.group in (0, 4):
             raw = 180 if self.group == 0 else -180
         self.angle = max(-50, min(50, raw))
 
     def follow(self, angle, now):
-        """Track the palm even while a fist stroke suppresses key selection."""
+        """Update orientation without advancing any input timers."""
         self._measure(angle)
         self._rotate(now)
 
@@ -155,18 +168,20 @@ class LeftDial:
     def update(self, angle, fingers, count, now, arm_ms):
         """Only freeze the group during a pending, stable key selection."""
         if self.zero is None:
-            # One hidden joint need not block centering. Never calibrate on a
-            # known bend or turn an incomplete reading into a key selection.
-            values = [getattr(fingers, name) for name in TRACKED[count]]
-            opened = False not in values and values.count(None) <= 1
-            self._calibrate(angle, opened, now, arm_ms)
+            self._calibrate(angle, self._open_hand(fingers, count), now, arm_ms)
+            self.follow(angle, now)
             return None
 
         bent = self._read_fingers(fingers, count, now)
         self._measure(angle)
+        opened = bent == ()
+        # During a pending key, an unknown finger may still be bent. Keep
+        # the normal dropout handling until we actually need a release.
+        if bent is None and (self.reopening or self.locked):
+            opened = self._open_hand(fingers, count)
         if self.reopening:
             self._rotate(now)
-            if bent != ():
+            if not opened:
                 self.start_ms = None
                 return None
             if self.start_ms is None:
@@ -181,13 +196,6 @@ class LeftDial:
         # Once an end is selected, tolerate a slight inward turn during a bend.
         on_edge = ((self.group == 0 and self.angle >= EDGE_HOLD_MIN)
                    or (self.group == len(CENTERS) - 1 and self.angle <= -EDGE_HOLD_MIN))
-        opened = bent == ()
-        if bent is None:
-            visible = [getattr(fingers, name) for name in TRACKED[count]]
-            if False not in visible and visible.count(None) == 1:
-                # Release only if every finger used for the last key is visibly open.
-                opened = bool(self.pressed) and all(getattr(fingers, name) is True
-                                                    for name in self.pressed)
         if opened:
             self.bend_angle = None
             self._rotate(now)
@@ -228,7 +236,7 @@ class LeftDial:
             self.bend_angle = self.angle
         if not on_edge and (abs(self.angle - self.bend_angle) > DRIFT_LIMIT
                             or abs(self.angle - CENTERS[self.group]) > 10 + DRIFT_LIMIT):
-            self._lock("drift")
+            self._lock("drift", bent)
             self._rotate(now)
             return None
         self.status = "holding"

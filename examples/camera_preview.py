@@ -208,6 +208,13 @@ def _configure_capture(camera):
             camera.set(height, size[1])
 
 
+def _exposure_guard(camera, index):
+    if camera.getBackendName() == "DSHOW" and 0 <= index < 100:
+        from .exposure import ExposureGuard
+        return ExposureGuard(index)
+    return None
+
+
 def run(index, limit, trial=None, *, device="auto", live_mouse=None, settings=None, mic=False,
         far=None, follow=False, preview=True, app=None):
     tracker = HandTracker()
@@ -223,10 +230,7 @@ def run(index, limit, trial=None, *, device="auto", live_mouse=None, settings=No
             if not camera.isOpened():
                 raise RuntimeError("Cannot open camera. Check Windows permissions or --camera 1.")
             _configure_capture(camera)
-            exposure = None
-            if camera.getBackendName() == "DSHOW" and 0 <= index < 100:
-                from .exposure import ExposureGuard
-                exposure = ExposureGuard(index)
+            exposure = _exposure_guard(camera, index)
         except BaseException:
             camera.release()
             raise

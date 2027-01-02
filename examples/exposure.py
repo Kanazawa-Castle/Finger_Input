@@ -1,4 +1,4 @@
-"""Temporary DirectShow exposure control for slow camera delivery on Windows."""
+"""Temporary DirectShow recovery for near-black camera frames on Windows."""
 import ctypes as ct
 from contextlib import ExitStack, contextmanager
 from uuid import UUID
@@ -60,77 +60,52 @@ def _read(control):
     return value.value, mode.value
 
 
-@contextmanager
-def short_exposure(index):
-    with _camera_control(index) as control:
-        original, mode = _read(control)
-        bounds = [ct.c_long() for _ in range(5)]
-        _call(control, 3, 4, *map(ct.byref, bounds))
-        low, high, step, _, flags = (x.value for x in bounds)
-        if (mode != 1 or flags & 3 != 3 or not low <= -6 <= high
-                or step <= 0 or (-6 - low) % step):
-            raise OSError("Automatic exposure cannot be adjusted safely")
-        try:
-            _call(control, 4, 4, -6, 2)
-            if _read(control) != (-6, 2):
-                raise OSError("Manual exposure unavailable")
-            yield
-        finally:
-            # Some cameras ignore the value when switching directly to auto.
-            try:
-                _call(control, 4, 4, original, 2)
-            finally:
-                _call(control, 4, 4, original, mode)
-                if _read(control)[1] != mode:
-                    raise RuntimeError("Camera exposure did not return to auto")
+# The old low-FPS workaround could leave DirectShow in this exact mode.
+# Never force a shorter exposure to chase a frame-rate target.
+LEGACY_EXPOSURE = (-6, 2)
+AUTO = 1
+
+
+def _restore(control, original):
+    _call(control, 4, 4, *original)
+    if _read(control) != original:
+        raise RuntimeError("Camera exposure was not restored")
 
 
 class ExposureGuard:
+    """Recover a near-black image once, keeping the change local to capture."""
+
     def __init__(self, index):
         self.index = index
         self.active = ExitStack()
-        self.start = None
-        self.count = self.slow = self.bright = 0
-        self.last_restore = None
-        self.manual = False
-        self.disabled = False
+        self.dark_since = None
+        self.checked = False
 
     def update(self, now, image):
-        if self.disabled:
+        if self.checked:
             return
-        if self.start is None:
-            self.start = now
+        # Sample raw frames, before the software brightness correction.
+        if image[::32, ::32].mean() >= 10:
+            self.dark_since = None
             return
-        self.count += 1
-        elapsed = now - self.start
-        if elapsed < 500:
+        if self.dark_since is None:
+            self.dark_since = now
+        if now - self.dark_since < 250:
             return
-        fps = 1000 * self.count / elapsed
-        self.start, self.count = now, 0
-        if self.manual:
-            # Use raw pixels, before the software brightness correction.
-            light = image[::32, ::32].mean()
-            self.bright = self.bright + 1 if light >= 20 else 0
-            if self.bright >= 2:
-                self.close()
-                self.last_restore = now
-            return
-        self.slow = self.slow + 1 if 10 <= fps < 27 else 0
-        if self.slow >= 2:
-            # Avoid oscillation if returning to auto immediately slows capture.
-            if self.last_restore is not None and now - self.last_restore < 3000:
-                self.disabled = True
-                return
-            try:
-                self.active.enter_context(short_exposure(self.index))
-            except OSError as exc:
-                self.disabled = True
-                warnings.warn(f"Exposure control unavailable: {exc}")
-                return
-            self.manual = True
-            self.slow = 0
+        self.checked = True
+        try:
+            with ExitStack() as stack:
+                control = stack.enter_context(_camera_control(self.index))
+                original = _read(control)
+                if original != LEGACY_EXPOSURE:
+                    return
+                stack.callback(_restore, control, original)
+                _call(control, 4, 4, original[0], AUTO)
+                if _read(control)[1] != AUTO:
+                    raise OSError("Automatic exposure unavailable")
+                self.active = stack.pop_all()
+        except OSError as exc:
+            warnings.warn(f"Exposure recovery unavailable: {exc}")
 
     def close(self):
         self.active.close()
-        self.manual = False
-        self.bright = 0

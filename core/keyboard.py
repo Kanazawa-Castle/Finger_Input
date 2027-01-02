@@ -205,23 +205,30 @@ class KeyboardDecoder:
         self.start_since_ms: int | None = None
         self.enter = FistEnter()
         self.dial = LeftDial()
-        if previous is not None and previous.zero is not None:
+        if previous is not None:
             self.dial.resume_from(previous)
         self.recognized_frame: HandFrame | None = None
         self.confirmed_code: PoseCode | None = None
         self.last_frame_id: int | None = None
         self._clear_candidate()
 
-    def tracking_lost(self, now: int) -> None:
-        """Cancel candidates immediately. A longer gap requires reopening, not re-centering."""
-        if self.dial.zero is None:
+    def tracking_lost(self, now: int, *, left: HandState | None = None, aspect: float = 1.0) -> None:
+        """Cancel input but let a reacquired palm update the dial display."""
+        if self.hands != DIAL:
             self.reset()
             return
         if self.recognized_frame is not None:
-            self._resume_until_ms = self.recognized_frame.timestamp_ms + TRACKING_GRACE_MS
+            if self.dial.zero is not None:
+                self._resume_until_ms = self.recognized_frame.timestamp_ms + TRACKING_GRACE_MS
             self.reset(keep_center=True)
-        if self._resume_until_ms is None or now > self._resume_until_ms:
+        if self.dial.zero is not None and (self._resume_until_ms is None or now > self._resume_until_ms):
             self.dial.wait_for_open()
+        # A fast sweep may provide only isolated detections. Never count
+        # these reset frames towards a hold, a release or the tracking grace.
+        if left is not None and left.tracking_reset and left.handedness == "left":
+            angle = palm_angle(left, aspect)
+            if angle is not None:
+                self.dial.follow(angle, now)
 
     def _clear_candidate(self) -> None:
         self.candidate_code: PoseCode | None = None
@@ -303,7 +310,7 @@ class KeyboardDecoder:
         if ((left_only and frame.left is None)
                 or (frame.left is not None and frame.left.tracking_reset)
                 or (frame.right is not None and frame.right.tracking_reset)):
-            self.tracking_lost(frame.timestamp_ms)
+            self.tracking_lost(frame.timestamp_ms, left=frame.left, aspect=aspect)
             return None
 
         # The shared camera trial skips callbacks on tracking loss or reset.

@@ -59,7 +59,7 @@ class TestLeftDial(unittest.TestCase):
         frame = self.frames.next(left=hand, step_ms=ms)
         if self.io.update(frame):
             return self.decoder.process(frame, self.io, aspect=aspect)
-        self.decoder.tracking_lost(frame.timestamp_ms)
+        self.decoder.tracking_lost(frame.timestamp_ms, left=frame.left, aspect=aspect)
         return None
 
     def arm(self, center=0, bits=OPEN):
@@ -189,6 +189,39 @@ class TestLeftDial(unittest.TestCase):
             self.assertIsNone(self.feed(0, bits, 100))
         self.assertEqual(self.log.events, [("key_press", "i"), ("key_release", "i")])
 
+    def test_reopen_after_shaking_tolerates_one_unrelated_unknown(self):
+        self.arm()
+        self.tap(0, SINGLE[1], "i")
+        self.feed(None, ms=300)
+        for bits in ("1?111", "1?111", SINGLE[1], SINGLE[1], "??111", "??111"):
+            self.feed(40, bits, 120)
+            self.assertFalse(self.decoder.armed)
+        for angle in (40, 20, 0, -20, -40):
+            self.feed(angle, "?1111")
+        self.assertTrue(self.decoder.armed)
+        self.assertEqual(self.decoder.dial.group, 4)
+        self.assertEqual(self.log.events, [("key_press", "i"), ("key_release", "i")])
+        self.assertIsNone(self.feed(-20, SINGLE[1]))
+        self.assertEqual(self.feed(-20, SINGLE[1], 90), "y")
+
+    def test_fist_with_obscured_thumb_does_not_block_the_next_key(self):
+        self.arm()
+        self.feed(0, "?0000")
+        self.feed(20, "?1111")
+        self.feed(40, "?1111")
+        self.assertIsNone(self.feed(40, SINGLE[1]))
+        self.assertEqual(self.feed(40, SINGLE[1], 90), "z")
+
+    def test_hidden_bent_finger_does_not_revive_a_cancelled_turn(self):
+        self.arm()
+        self.feed(0, SINGLE[1])
+        self.feed(20, SINGLE[1], 160)
+        self.assertEqual(self.decoder.dial.status, "drift")
+        for bits in ("1?111", "1?111", SINGLE[1], SINGLE[1]):
+            self.feed(20, bits, 100)
+        self.assertFalse(self.log.events)
+        self.tap(20, SINGLE[1], "s")
+
     def test_repeated_turns_follow_palm_while_input_is_blocked(self):
         self.arm()
         self.tap(0, SINGLE[0], "a")
@@ -245,10 +278,36 @@ class TestLeftDial(unittest.TestCase):
             with self.assertRaises(ValueError):
                 KeyboardDecoder(dial_hold_ms=invalid)
 
+    def test_first_sweep_tracks_all_groups_and_accepts_the_first_key(self):
+        for angle in (40, 20, 0, -20, -40, -20, 0, 20, 40):
+            self.assertIsNone(self.feed(angle))
+            self.assertEqual(self.decoder.dial.group, 2 - angle//20)
+        self.assertTrue(self.decoder.armed)
+        self.assertEqual(self.decoder.dial.zero, 0)
+        self.assertIsNone(self.feed(40, SINGLE[1]))
+        self.assertEqual(self.feed(40, SINGLE[1], 80), "z")
+        self.assertEqual(self.log.events, [("key_press", "z"), ("key_release", "z")])
+
+    def test_first_detections_can_preview_but_cannot_arm_or_type(self):
+        for angle in (40, -40, 20, -20):
+            self.feed(angle)
+            self.assertEqual(self.decoder.dial.group, 2 - angle//20)
+            self.feed(None)
+            self.assertEqual(self.decoder.dial.group, 2 - angle//20)
+        for angle, bits in ((40, "??111"), (-40, SINGLE[0]), (20, SINGLE[0]), (0, "00000")):
+            self.feed(angle, bits, 200)
+            self.assertEqual(self.decoder.dial.group, 2 - angle//20)
+            self.assertFalse(self.decoder.armed)
+            self.assertIsNone(self.decoder.candidate_code)
+        self.arm(center=25)
+        self.assertEqual(self.decoder.dial.group, 2)
+        self.assertAlmostEqual(self.decoder.dial.zero, 25)
+        self.assertFalse(self.log.events)
+
     def test_calibration_tolerates_one_obscured_finger_but_not_bends(self):
         self.feed()
         self.feed()
-        self.feed(15, ms=200)
+        self.feed(15, ms=self.decoder.arm_ms-1)
         self.assertFalse(self.decoder.armed)
         self.feed(15, "0?111", 200)
         self.feed(15, "??111", 200)

@@ -29,9 +29,9 @@ BUTTONS = {5: (403, 15, 475, 51), 3: (480, 15, 552, 51), "edit": (569, 15, 705, 
 KEY_FONT = _font(28) or ImageFont.load_default(28)
 TINY = _font(12) or ImageFont.load_default(12)
 STATUS = {
-    "open": ("左手を開いて正面を設定", "Open left hand to center"),
+    "open": ("左手を開いて入力を開始", "Open left hand to start"),
     "reopen": ("左手を開いて入力を再開", "Open left hand to resume"),
-    "calibrating": ("そのまま保持して正面を設定", "Hold still to center"),
+    "calibrating": ("正面を設定中", "Setting center"),
     "ready": ("傾けて選び、指を曲げる", "Tilt, then bend a finger"),
     "release": ("指を伸ばして次の入力へ", "Open hand for next key"),
     "drift": ("角度が変わりました。指を伸ばす", "Angle changed. Open hand"),
@@ -145,6 +145,8 @@ class DialDisplay:
         needs_release = dial.status == "release" and decoder.confirmed_code is None
         hint = STATUS[dial.status][0 if JP else 1] if (
             not decoder.armed or needs_release or dial.status in ("drift", "unknown", "invalid")) else None
+        if frame.left is None and not decoder.armed:
+            hint = "左手を映してください" if JP else "Show your left hand"
         # After the lift animation, wrist jitter alone does not change the
         # needle-free guide. Reuse its pixels until a visible property changes.
         moving = dial.group_since_ms is not None and frame.timestamp_ms - dial.group_since_ms < LIFT_MS
